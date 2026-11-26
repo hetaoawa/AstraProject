@@ -1,5 +1,8 @@
 package top.hetaoawa.astra.qq;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -22,11 +25,34 @@ public final class OutboundQueue implements AutoCloseable {
       String bytes,
       Map<String, String> headers,
       Map<String, UploadFile> files,
-      long expiresAt) {}
+      long expiresAt,
+      boolean replyReserved,
+      @JsonAlias("groupReplySource") ChatRef replySource,
+      @JsonAlias("automaticGroupReply") boolean automaticReply) {
+    public Job(
+        String id,
+        BotId bot,
+        String owner,
+        String method,
+        String path,
+        Map<String, Object> query,
+        Map<String, Object> body,
+        String uploadUrl,
+        String bytes,
+        Map<String, String> headers,
+        Map<String, UploadFile> files,
+        long expiresAt) {
+      this(
+          id, bot, owner, method, path, query, body, uploadUrl, bytes, headers, files, expiresAt,
+          false, null, false);
+    }
+  }
 
   private final EventQueue queue;
   private final OutboundStore store;
   private final Map<BotId, DirectQqApi> apis;
+  private final Map<BotId, String> replyAdmins;
+  private final BiPredicate<Identity, String> matchesUnion;
 
   private record Work(EventQueue.Delivery delivery, Job job) {}
 
@@ -71,10 +97,22 @@ public final class OutboundQueue implements AutoCloseable {
       Map<BotId, DirectQqApi> apis,
       Map<BotId, Double> rates,
       Observer observer) {
+    this(queue, store, apis, observer, Map.of(), (user, union) -> false);
+  }
+
+  public OutboundQueue(
+      EventQueue queue,
+      OutboundStore store,
+      Map<BotId, DirectQqApi> apis,
+      Observer observer,
+      Map<BotId, String> replyAdmins,
+      BiPredicate<Identity, String> matchesUnion) {
     this.queue = queue;
     this.store = store;
     this.apis = Map.copyOf(apis);
     this.observer = observer;
+    this.replyAdmins = Map.copyOf(replyAdmins);
+    this.matchesUnion = matchesUnion;
     store.recover(queue.backend().equals("redis"));
     apis.keySet().forEach(bot -> workers.submit(() -> consume(bot)));
   }
@@ -107,7 +145,31 @@ public final class OutboundQueue implements AutoCloseable {
 
       public CompletionStage<ApiResponse> raw(
           String method, String path, Map<String, Object> query, Map<String, Object> body) {
-        return submit(owner, bot, method, path, query, body, null, null, Map.of(), 0);
+        try {
+          String mid = QqJson.string(body.get("msg_id"));
+          var chat = mid.isBlank() ? null : passiveMessageTarget(bot, method, path);
+          if (chat != null) {
+            if (body.containsKey("event_id")
+                || Boolean.parseBoolean(String.valueOf(body.get("is_wakeup"))))
+              throw new IllegalArgumentException(
+                  "msg_id cannot be combined with event_id or is_wakeup");
+            Integer expectedSequence =
+                body.get("msg_seq") == null
+                    ? null
+                    : Integer.valueOf(QqJson.string(body.get("msg_seq")));
+            return submitReply(
+                owner,
+                chat,
+                path,
+                query,
+                body,
+                claim(chat, mid, expectedSequence),
+                chat.scene() == Scene.GROUP ? chat : null);
+          }
+          return submit(owner, bot, method, path, query, body, null, null, Map.of(), 0);
+        } catch (RuntimeException failure) {
+          return CompletableFuture.failedFuture(failure);
+        }
       }
 
       public CompletionStage<ApiResponse> uploadPart(
@@ -138,7 +200,10 @@ public final class OutboundQueue implements AutoCloseable {
             null,
             Map.of(),
             files,
-            0);
+            0,
+            false,
+            null,
+            false);
       }
     };
   }
@@ -149,10 +214,186 @@ public final class OutboundQueue implements AutoCloseable {
     if (!apis.containsKey(message.data().bot())) return;
     var scene = message.chat().scene();
     if (scene != Scene.GROUP && scene != Scene.C2C) return;
-    long deadline =
-        message.data().occurredAt().plusSeconds(scene == Scene.C2C ? 3600 : 300).toEpochMilli();
-    store.rememberReply(
-        message.chat().key(), message.message().id(), deadline, scene == Scene.C2C ? 4 : 5);
+    long occurredAt = message.data().occurredAt().toEpochMilli();
+    long deadline = replyDeadline(message);
+    if (scene == Scene.C2C) {
+      store.rememberReply(message.chat().key(), message.message().id(), deadline, 4);
+      return;
+    }
+    String type = message.data().platformType();
+    if (!type.equals("GROUP_MESSAGE_CREATE") && !type.equals("GROUP_AT_MESSAGE_CREATE")) return;
+    String admin = replyAdmins.get(message.bot());
+    var content = message.message().content();
+    var author = content == null ? null : content.author();
+    Boolean adminHasRole = adminRole(admin, author);
+    if (adminHasRole == null && admin != null && !admin.isBlank() && content != null)
+      for (var mention : content.mentions()) {
+        adminHasRole = adminRole(admin, mention);
+        if (adminHasRole != null) break;
+      }
+    var sender =
+        author == null
+            ? null
+            : new OutboundStore.GroupSender(
+                nonblank(author.userOpenid()), nonblank(author.unionOpenid()));
+    store.observeGroupReply(
+        message.chat().key(),
+        message.message().id(),
+        occurredAt,
+        deadline,
+        type.equals("GROUP_MESSAGE_CREATE"),
+        admin,
+        adminHasRole,
+        sender);
+  }
+
+  static long replyDeadline(MessageEvent message) {
+    var scene = message.chat().scene();
+    return message
+        .data()
+        .occurredAt()
+        .plusSeconds(scene == Scene.GROUP || scene == Scene.C2C ? 3600 : 300)
+        .toEpochMilli();
+  }
+
+  private static String nonblank(String field) {
+    return field == null || field.isBlank() ? null : field;
+  }
+
+  private static Boolean adminRole(String admin, PlatformMember member) {
+    if (admin == null
+        || admin.isBlank()
+        || member == null
+        || !(admin.equals(member.memberOpenid()) || admin.equals(member.userOpenid()))) return null;
+    return switch (Objects.toString(member.memberRole(), "")) {
+      case "owner", "admin" -> true;
+      case "member" -> false;
+      default -> null;
+    };
+  }
+
+  private static ChatRef passiveMessageTarget(BotId bot, String method, String path) {
+    if (!"POST".equals(method)) return null;
+    String[] parts = path.split("/", -1);
+    if (parts.length != 5
+        || !parts[0].isEmpty()
+        || !"v2".equals(parts[1])
+        || !"messages".equals(parts[4])
+        || parts[3].isBlank()) return null;
+    Scene scene =
+        switch (parts[2]) {
+          case "groups" -> Scene.GROUP;
+          case "users" -> Scene.C2C;
+          default -> null;
+        };
+    return scene == null
+        ? null
+        : new ChatRef(
+            bot,
+            scene,
+            URLDecoder.decode(parts[3].replace("+", "%2B"), StandardCharsets.UTF_8),
+            "");
+  }
+
+  private OutboundStore.GroupReply groupReply(ChatRef source, boolean automatic) {
+    return new OutboundStore.GroupReply(source.key(), replyAdmins.get(source.bot()), automatic);
+  }
+
+  OutboundStore.Reply claim(ChatRef source, String messageId) {
+    return claim(source, messageId, null);
+  }
+
+  private OutboundStore.Reply claim(ChatRef source, String messageId, Integer expectedSequence) {
+    long now = System.currentTimeMillis();
+    return source.scene() == Scene.GROUP
+        ? store.claimGroupReply(groupReply(source, false), messageId, now, expectedSequence)
+        : store.claimReply(source.key(), messageId, now, expectedSequence);
+  }
+
+  private OutboundStore.Reply claimLatestReply(ChatRef source, Set<String> excluded) {
+    long now = System.currentTimeMillis();
+    return source.scene() == Scene.GROUP
+        ? store.claimGroupReply(groupReply(source, true), null, now, null, excluded)
+        : store.claimReply(source.key(), null, now, null, excluded);
+  }
+
+  boolean isGroupSender(ChatRef source, String messageId, String userOpenid) {
+    var sender = store.groupSender(source.key(), messageId, System.currentTimeMillis());
+    if (sender == null) return false;
+    if (sender.userOpenid() != null) return sender.userOpenid().equals(userOpenid);
+    return sender.unionOpenid() != null
+        && matchesUnion.test(
+            new Identity(source.bot(), EntityType.USER, "user_openid", userOpenid),
+            sender.unionOpenid());
+  }
+
+  CompletionStage<ApiResponse> submitReply(
+      String owner,
+      ChatRef target,
+      String path,
+      Map<String, Object> query,
+      Map<String, Object> body,
+      OutboundStore.Reply reply,
+      ChatRef groupSource) {
+    if (reply == null)
+      return CompletableFuture.failedFuture(
+          new PlatformException(
+              "Passive reply is unavailable for this target",
+              0,
+              "REPLY_UNAVAILABLE",
+              "",
+              true,
+              null));
+    return submitFiles(
+        owner,
+        target.bot(),
+        "POST",
+        path,
+        query,
+        messageBody(body, reply),
+        null,
+        null,
+        Map.of(),
+        Map.of(),
+        reply.expiresAt(),
+        true,
+        groupSource,
+        false);
+  }
+
+  CompletionStage<ApiResponse> submitAutomaticMessage(
+      String owner, ChatRef target, String path, Map<String, Object> body) {
+    var reply = claimLatestReply(target, Set.of());
+    return submitFiles(
+        owner,
+        target.bot(),
+        "POST",
+        path,
+        Map.of(),
+        messageBody(body, reply),
+        null,
+        null,
+        Map.of(),
+        Map.of(),
+        reply == null ? 0 : reply.expiresAt(),
+        reply != null,
+        target,
+        true);
+  }
+
+  private static Map<String, Object> messageBody(
+      Map<String, Object> body, OutboundStore.Reply reply) {
+    var request = new LinkedHashMap<>(body);
+    if (reply == null) {
+      request.remove("msg_id");
+      request.remove("msg_seq");
+    } else {
+      request.put("msg_id", reply.messageId());
+      request.put("msg_seq", reply.sequence());
+      request.remove("event_id");
+      request.remove("is_wakeup");
+    }
+    return Collections.unmodifiableMap(request);
   }
 
   public CompletionStage<ApiResponse> submit(
@@ -167,7 +408,8 @@ public final class OutboundQueue implements AutoCloseable {
       Map<String, String> headers,
       long expiresAt) {
     return submitFiles(
-        owner, bot, method, path, query, body, upload, bytes, headers, Map.of(), expiresAt);
+        owner, bot, method, path, query, body, upload, bytes, headers, Map.of(), expiresAt, false,
+        null, false);
   }
 
   private CompletionStage<ApiResponse> submitFiles(
@@ -181,7 +423,10 @@ public final class OutboundQueue implements AutoCloseable {
       String bytes,
       Map<String, String> headers,
       Map<String, UploadFile> files,
-      long expiresAt) {
+      long expiresAt,
+      boolean replyReserved,
+      ChatRef replySource,
+      boolean automaticReply) {
     String id = UUID.randomUUID().toString();
     var future = new CompletableFuture<ApiResponse>();
     try {
@@ -198,7 +443,10 @@ public final class OutboundQueue implements AutoCloseable {
               bytes,
               Map.copyOf(headers),
               Map.copyOf(files),
-              expiresAt);
+              expiresAt,
+              replyReserved,
+              replySource,
+              automaticReply);
       String payload = QqJson.write(job);
       if (payload.length() > 16 * 1024 * 1024)
         throw new IllegalArgumentException(
@@ -290,66 +538,58 @@ public final class OutboundQueue implements AutoCloseable {
     Job job = work.job();
     ApiResponse response = null;
     Throwable error = null;
+    var generation = new AtomicLong();
     try {
       while (running.get() && !queue.healthy()) Thread.sleep(250);
-      OutboundLimits.Guard before =
-          new OutboundLimits.Guard() {
-            public void check() {
-              if (!running.get()) throw new CancellationException("Runtime stopped");
-              if (cancelled.contains(job.id())) throw new CancellationException("Plugin disabled");
-              if (job.expiresAt() > 0 && System.currentTimeMillis() >= job.expiresAt())
-                throw new PlatformException(
-                    "Passive reply expired before transmission",
-                    0,
-                    "REPLY_EXPIRED",
-                    "",
-                    true,
-                    null);
-            }
-
-            public boolean ready() {
-              return queue.healthy();
-            }
-
-            public void run() {
-              check();
-              // Waiting jobs remain PENDING. Only an admitted HTTP call becomes STARTED.
-              if (!store.start(job.id()))
-                throw new PlatformException(
-                    "Outbound request cancelled or interrupted; not replayed",
-                    0,
-                    "NOT_REPLAYED",
-                    "",
-                    true,
-                    null);
-            }
-          };
-      before.check();
-      var api = apis.get(job.bot());
-      if (job.uploadUrl() != null)
-        response =
-            api.uploadPart(
-                    job.uploadUrl(), Base64.getDecoder().decode(job.bytes()), job.headers(), before)
-                .toCompletableFuture()
-                .get();
-      else if (!job.files().isEmpty()) {
-        Map<String, String> fields = new LinkedHashMap<>();
-        job.body().forEach((k, v) -> fields.put(k, String.valueOf(v)));
-        response =
-            api.multipart(job.method(), job.path(), fields, job.files(), before)
-                .toCompletableFuture()
-                .get();
-      } else response = api.execute(job.method(), job.path(), job.query(), job.body(), before);
+      var rejected = new HashSet<String>();
+      if (job.automaticReply() && !job.replyReserved()) job = selectReply(job, rejected);
+      while (true) {
+        try {
+          response = transmit(job, generation);
+          break;
+        } catch (PlatformException failure) {
+          if (!job.automaticReply() || !job.replyReserved()) throw failure;
+          checkPending(job);
+          if (qqRejectedReply(failure)) {
+            if (!store.retryRejectedReply(
+                job.id(),
+                groupReply(job),
+                generation.get(),
+                "40034128".equals(failure.code()),
+                System.currentTimeMillis(),
+                job.expiresAt())) throw notReplayed();
+            rejected.add(QqJson.string(job.body().get("msg_id")));
+          } else if (failure.status() != 0
+              || !("REPLY_EXPIRED".equals(failure.code())
+                  || "REPLY_UNAVAILABLE".equals(failure.code()))) throw failure;
+          job = selectReply(job, rejected);
+          generation.set(0);
+        }
+      }
     } catch (Throwable e) {
       error = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
     }
     if (!running.get()) return;
+    long outcomeAt = System.currentTimeMillis();
+    var group = groupReply(job);
     while (running.get()) {
       try {
-        store.finish(
-            job.id(),
-            error == null ? "SUCCESS" : "FAILED",
-            error == null ? QqJson.write(response) : error.toString());
+        String state = error == null ? "SUCCESS" : "FAILED";
+        String result = error == null ? QqJson.write(response) : error.toString();
+        if (group != null
+            && generation.get() > 0
+            && (error == null
+                || error instanceof PlatformException failure && failure.status() > 0))
+          store.finishGroupReply(
+              job.id(),
+              state,
+              result,
+              group,
+              generation.get(),
+              error instanceof PlatformException failure && "40034128".equals(failure.code()),
+              outcomeAt,
+              job.expiresAt());
+        else store.finish(job.id(), state, result);
         observer.after(job, response, error);
         queue.acknowledge(work.delivery());
         break;
@@ -364,6 +604,119 @@ public final class OutboundQueue implements AutoCloseable {
       if (error == null) future.complete(response);
       else future.completeExceptionally(error);
     }
+  }
+
+  private Job selectReply(Job job, Set<String> rejected) {
+    checkPending(job);
+    var reply = claimLatestReply(job.replySource(), rejected);
+    return new Job(
+        job.id(),
+        job.bot(),
+        job.owner(),
+        job.method(),
+        job.path(),
+        job.query(),
+        messageBody(job.body(), reply),
+        job.uploadUrl(),
+        job.bytes(),
+        job.headers(),
+        job.files(),
+        reply == null ? 0 : reply.expiresAt(),
+        reply != null,
+        job.replySource(),
+        true);
+  }
+
+  private static boolean qqRejectedReply(PlatformException failure) {
+    return failure.outcomeKnown()
+        && (failure.status() == 400 || failure.status() / 100 == 2)
+        && ("40034005".equals(failure.code()) || "40034128".equals(failure.code()));
+  }
+
+  private OutboundStore.GroupReply groupReply(Job job) {
+    var source = job.replySource();
+    return source != null && source.scene() == Scene.GROUP && job.replyReserved()
+        ? groupReply(source, job.automaticReply())
+        : null;
+  }
+
+  private void checkPending(Job job) {
+    if (!running.get()) throw new CancellationException("Runtime stopped");
+    if (cancelled.contains(job.id())) throw new CancellationException("Plugin disabled");
+  }
+
+  private static PlatformException notReplayed() {
+    return new PlatformException(
+        "Outbound request cancelled or interrupted; not replayed",
+        0,
+        "NOT_REPLAYED",
+        "",
+        true,
+        null);
+  }
+
+  private ApiResponse transmit(Job job, AtomicLong generation) throws Exception {
+    var group = groupReply(job);
+    var reply =
+        group == null
+            ? null
+            : new OutboundStore.Reply(
+                QqJson.string(job.body().get("msg_id")),
+                (int) QqJson.number(job.body().get("msg_seq"), 0),
+                job.expiresAt());
+    OutboundLimits.Guard before =
+        new OutboundLimits.Guard() {
+          public void check() {
+            checkPending(job);
+            if (job.expiresAt() > 0 && System.currentTimeMillis() >= job.expiresAt())
+              throw new PlatformException(
+                  "Passive reply expired before transmission", 0, "REPLY_EXPIRED", "", true, null);
+          }
+
+          public boolean ready() {
+            return queue.healthy();
+          }
+
+          public boolean replyReserved() {
+            return job.replyReserved();
+          }
+
+          public void checkBeforeCharge() {
+            if (!job.automaticReply() || !job.replyReserved()) return;
+            check();
+            if (group != null) store.checkGroupReply(group, reply, System.currentTimeMillis());
+          }
+
+          public void run() {
+            check();
+            // Waiting jobs remain PENDING. Only an admitted HTTP call becomes STARTED.
+            boolean started;
+            if (group == null) started = store.start(job.id());
+            else {
+              long admitted =
+                  store.startGroupReply(job.id(), group, reply, System.currentTimeMillis());
+              generation.set(admitted);
+              started = admitted >= 0;
+            }
+            if (!started) throw notReplayed();
+          }
+        };
+    before.check();
+    before.checkBeforeCharge();
+    var api = apis.get(job.bot());
+    if (job.uploadUrl() != null)
+      return api.uploadPart(
+              job.uploadUrl(), Base64.getDecoder().decode(job.bytes()), job.headers(), before)
+          .toCompletableFuture()
+          .get();
+    if (!job.files().isEmpty()) {
+      Map<String, String> fields = new LinkedHashMap<>();
+      job.body().forEach((k, v) -> fields.put(k, String.valueOf(v)));
+      return api.multipart(job.method(), job.path(), fields, job.files(), before)
+          .toCompletableFuture()
+          .get();
+    }
+    return api.execute(job.method(), job.path(), job.query(), job.body(), before);
   }
 
   public void cancel(String owner, BotId bot) {

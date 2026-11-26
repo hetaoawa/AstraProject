@@ -109,6 +109,7 @@ https://你的域名/qq/webhook/{environment}/{appId}
 | `shards` | `1` | 本进程创建的 WebSocket 分片数 |
 | `union-enabled` | `false` | 开启已获平台授权的 union 关联 |
 | `union-scope` | 空 | union 共享范围，开启关联后必填 |
+| `admin-openid` | 空 | 可选，单个机器人开发者的 OpenID。群事件明确显示此人为群主或管理员时，该群的每条消息可回复 50 次，详见 [消息用法](messages.md#群回复额度与管理员配置) |
 
 示例配置通过 `QQ_APP_ID` 和 `QQ_BOT_SECRET` 环境变量读取凭据，占位符没有默认值。请在启动前设置。限速配置的含义和生效范围见 [接口限速与配额](rate-limits.md)。
 

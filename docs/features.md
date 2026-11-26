@@ -1,6 +1,6 @@
 # 功能使用与限制
 
-本页作为项目能力的查询入口，按 2026-11-17 的源码整理。插件通过 `astra-api` 使用这些功能，无需依赖 Spring。平台权限、订阅范围和实际额度由机器人账号决定；本地构建通过不能代替实际平台验证。
+本页作为项目能力的查询入口，按 2026-11-21 的源码整理。插件通过 `astra-api` 使用这些功能，无需依赖 Spring。平台权限、订阅范围和实际额度由机器人账号决定；本地构建通过不能代替实际平台验证。
 
 ## 功能一览
 
@@ -8,8 +8,9 @@
 | --- | --- | --- |
 | 多机器人与事件接收 | 配置 `astra.bots`，使用 [事件注解](plugins.md#事件注解) | 同一进程可配置多个机器人；AppID、环境、场景分别隔离；每个机器人环境选择 Webhook 或 WebSocket |
 | 群全量、群 AT、单聊及频道消息 | `MessageEvent.message().content()`，见 [消息字段](messages.md#消息内容) | 群全量消息需在开放平台开启接收所有消息并正确订阅；只读实际收到的字段，缺失值为 `null` 或空集合 |
-| 指定消息回复 | `context.reply(event, text)`、`messaging().reply(event, body)` | 始终使用指定消息 ID；群聊 5 分钟、5 次，单聊 60 分钟、4 次；过期或耗尽返回错误 |
-| 自动复用被动 ID | `messaging().send(chat, body)`，见 [自动使用被动回复](messages.md#自动使用被动回复) | 仅群聊和单聊；优先使用当前聊天最早到期的有效 ID，全部不可用时才发送主动消息；不依赖历史或归档开关 |
+| 指定消息回复 | `context.reply(event, text)`、`messaging().reply(event, body)` | 群消息和单聊消息均有效 60 分钟，群消息默认 5 次，满足管理员条件时为 50 次，原生单聊 4 次 |
+| 自动复用被动 ID | `messaging().send(chat, body)`，见 [自动使用被动回复](messages.md#自动使用被动回复) | 单聊和已确认全量模式的群可借用同会话 ID，不扣主动额度，仍计入发送接口频率 |
+| 群消息私聊回复 | `messaging().replyPrivately(groupEvent, userOpenid, body)`，见 [群消息私聊回复](messages.md#群消息私聊回复) | 仅原群消息发送者且为好友，与群内发送共用该条消息的时效和回复次数 |
 | 主动消息、互动召回与限速 | `messaging().send`；单聊 Map 可指定 `is_wakeup=true` | 主动群聊每群、单聊每用户分别为 1000 条/日，另有每分钟、每秒限制；互动召回需存在有效互动，见 [完整配额规则](rate-limits.md) |
 | 文本、Markdown、富媒体和图文卡片 | `MessagePayload.text`、`markdown`、`media`、`card`，见 [请求示例](messages.md#常用请求) | 富媒体先上传获取 `file_info`；图文卡片使用 `msg_type=8`，标题 1～50 字、描述 1～200 字、HTTPS 地址最长 1024 字符；频道另有 Embed、Ark 等格式 |
 | 群内 @全体成员 | 在文本或 Markdown 中加入 `<qqbot-at-everyone />` | 需要群管理员权限；同一机器人、环境、群每天最多尝试 1 次，主动和被动共享次数 |
@@ -39,9 +40,9 @@ context.messaging().reply(event, MessagePayload.text("收到"));
 context.messaging().send(event.chat(), MessagePayload.text("处理完成"));
 ```
 
-两种方式共享每个 ID 的回复次数。记录、序号和到期时间保存在数据库，重复推送不会重置，多个插件也不会各获得一份额度。ID 和序号在入队前预留，失败、取消或结果不明时不返还；排队时过期会报错，不自动改成主动发送。
+两种方式共享每个 ID 的回复次数。记录、序号和到期时间保存在数据库，重复推送不会重置，多个插件也不会各获得一份额度。`send` 优先选最新的可用 ID，排队失效后重新选择，没有候选时改走主动发送。显式回复仍使用指定的 ID。更换 ID、失败、取消或结果不明时，已预留的次数不会返还。
 
-`PlatformApi.raw`、`call` 仍要求插件自行管理消息 ID、序号和时效，不自动选择 ID。频道和频道私信也不使用这个自动选择功能。每个接口的频率、主动额度、每日配额、冷却和自定义预算见 [接口限速与配额](rate-limits.md)。
+`PlatformApi.raw`、`call` 不自动选择 ID。用这两个入口对群聊或单聊发送普通消息，并提供 `msg_id` 时，框架会校验同会话归属并分配序号。群消息回复私聊使用 `replyPrivately`。频道与频道私信需要按各自规则发送。每个接口的频率、主动额度、每日配额、冷却和自定义预算见 [接口限速与配额](rate-limits.md)。
 
 ## 当前群消息字段
 

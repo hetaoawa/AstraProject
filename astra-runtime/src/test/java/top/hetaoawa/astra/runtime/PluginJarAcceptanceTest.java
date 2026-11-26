@@ -48,16 +48,7 @@ class PluginJarAcceptanceTest {
       ContextFactory contexts =
           (id, b) ->
               new RuntimeContext(
-                  id,
-                  b,
-                  registry,
-                  outbound,
-                  new JdbcOutboundStore(db),
-                  directory,
-                  history,
-                  sessions,
-                  tasks,
-                  services,
+                  id, b, registry, outbound, directory, history, sessions, tasks, services,
                   Map.of());
       try (var host =
           new PluginHost(

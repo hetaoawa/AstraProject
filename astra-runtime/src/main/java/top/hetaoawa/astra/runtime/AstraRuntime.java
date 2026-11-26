@@ -130,7 +130,21 @@ public final class AstraRuntime implements DisposableBean {
           services.put(id, new ServiceRegistry());
         });
     var observer = new ApiObservations(directory, history);
-    outbound = new OutboundQueue(queues.outbound(), outboundStore, apis, observer);
+    var replyAdmins = new HashMap<BotId, String>();
+    bots.forEach((bot, options) -> replyAdmins.put(bot, options.adminOpenid()));
+    outbound =
+        new OutboundQueue(
+            queues.outbound(),
+            outboundStore,
+            apis,
+            observer,
+            replyAdmins,
+            (user, union) ->
+                bots.get(user.bot()).unionEnabled()
+                    && directory
+                        .find(user)
+                        .map(profile -> union.equals(profile.fields().get("union_openid")))
+                        .orElse(false));
     groupDirectory = new GroupDirectory(directory, outbound, List.copyOf(bots.keySet()));
     registry = new HandlerRegistry();
     sessions = new SessionManager();
@@ -142,7 +156,6 @@ public final class AstraRuntime implements DisposableBean {
                 bot,
                 registry,
                 outbound,
-                outboundStore,
                 groupDirectory,
                 history,
                 sessions,

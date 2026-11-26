@@ -64,6 +64,7 @@ astra:
       shards: 1
       union-enabled: false
       union-scope: ""
+      # admin-openid: "群事件中该机器人开发者的 OpenID"
     # 可继续增加不同 AppID，或相同 AppID 的不同环境。
     # union-enabled: true 时必须填写明确的 union-scope。
     # 互通 bot 必须同属一个 scope，并已经向平台申请互通能力。

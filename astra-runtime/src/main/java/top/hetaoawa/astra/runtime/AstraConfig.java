@@ -59,8 +59,10 @@ public record AstraConfig(
       @DefaultValue("30s") java.time.Duration requestTimeout,
       @DefaultValue("5m") java.time.Duration signatureTolerance,
       @DefaultValue("false") boolean unionEnabled,
-      @DefaultValue("") String unionScope) {
+      @DefaultValue("") String unionScope,
+      @DefaultValue("") String adminOpenid) {
     public Bot {
+      adminOpenid = adminOpenid == null ? "" : adminOpenid.strip();
       if (appId == null || appId.isBlank() || secret == null || secret.isBlank())
         throw new IllegalArgumentException("Bot app-id and secret are required");
       if (!Set.of("WEBHOOK", "WEBSOCKET").contains(transport)

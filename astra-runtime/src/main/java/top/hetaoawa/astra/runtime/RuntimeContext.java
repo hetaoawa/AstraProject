@@ -32,7 +32,6 @@ final class RuntimeContext implements PluginContext {
       BotId bot,
       HandlerRegistry registry,
       OutboundQueue outbound,
-      OutboundStore outboundStore,
       Directory directory,
       JdbcHistory history,
       SessionManager sessions,
@@ -43,7 +42,7 @@ final class RuntimeContext implements PluginContext {
     this.bot = bot;
     this.registry = registry;
     this.generation = registry.generation(owner, bot);
-    this.messaging = new QqMessaging(owner, bot, outbound, outboundStore);
+    this.messaging = new QqMessaging(owner, bot, outbound);
     this.api = outbound.owned(owner, bot);
     this.directory = new ScopedDirectory(directory, owner, bot);
     this.history = new ScopedHistory(history, bot);
@@ -58,7 +57,6 @@ final class RuntimeContext implements PluginContext {
       BotId bot,
       HandlerRegistry registry,
       OutboundQueue outbound,
-      OutboundStore outboundStore,
       Directory directory,
       JdbcHistory history,
       SessionManager sessions,
@@ -71,7 +69,6 @@ final class RuntimeContext implements PluginContext {
         bot,
         registry,
         outbound,
-        outboundStore,
         directory,
         history,
         sessions,
@@ -91,7 +88,6 @@ final class RuntimeContext implements PluginContext {
       BotId bot,
       HandlerRegistry registry,
       OutboundQueue outbound,
-      OutboundStore outboundStore,
       Directory directory,
       JdbcHistory history,
       SessionManager sessions,
@@ -105,7 +101,6 @@ final class RuntimeContext implements PluginContext {
         bot,
         registry,
         outbound,
-        outboundStore,
         directory,
         history,
         sessions,

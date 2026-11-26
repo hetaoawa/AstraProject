@@ -180,7 +180,7 @@ class StorageContractTest {
     // Reopening must read the current version without executing migration DDL again.
     try (var reopened = new JdbcDatabase(dialect, url, username, password)) {
       assertEquals(
-          5,
+          6,
           reopened.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
     }
   }

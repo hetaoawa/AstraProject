@@ -41,7 +41,7 @@ public final class JdbcDatabase implements AutoCloseable {
     jdbc.execute(
         "CREATE TABLE IF NOT EXISTS astra_schema_version(version INTEGER NOT NULL PRIMARY KEY)");
     var v = jdbc.query("SELECT version FROM astra_schema_version", (rs, n) -> rs.getInt(1));
-    if (v.size() > 1 || !v.isEmpty() && (v.getFirst() < 1 || v.getFirst() > 5))
+    if (v.size() > 1 || !v.isEmpty() && (v.getFirst() < 1 || v.getFirst() > 6))
       throw new IllegalStateException("Unsupported Astra schema version");
     int current = v.isEmpty() ? 0 : v.getFirst();
     if (current == 0) {
@@ -99,6 +99,17 @@ public final class JdbcDatabase implements AutoCloseable {
     if (current == 4) {
       script("V5__passive_reply_contexts.sql");
       jdbc.update("UPDATE astra_schema_version SET version=5 WHERE version=4");
+      current = 5;
+    }
+    if (current == 5) {
+      script("V6__group_reply_policy.sql");
+      transaction.executeWithoutResult(
+          tx -> {
+            // V5 group deadlines were 5 minutes after the original message time.
+            jdbc.update(
+                "UPDATE astra_reply_contexts SET expires_at=expires_at+3300000 WHERE maximum=5");
+            jdbc.update("UPDATE astra_schema_version SET version=6 WHERE version=5");
+          });
     }
   }
 

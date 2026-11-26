@@ -1,8 +1,39 @@
 package top.hetaoawa.astra.storage;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import top.hetaoawa.astra.api.Keys;
+import top.hetaoawa.astra.api.PlatformException;
 import top.hetaoawa.astra.core.*;
 
 public final class JdbcOutboundStore implements OutboundStore {
+  private static final GroupPolicy UNKNOWN = new GroupPolicy(-1, false, "", -1, false, 0, 0);
+  private static final int BASE_GROUP_QUOTA = 5;
+  private static final int ELEVATED_GROUP_QUOTA = 50;
+  private static final int REJECTIONS_BEFORE_DOWNGRADE = 3;
+
+  private record GroupPolicy(
+      long modeAt,
+      boolean fullMode,
+      String adminKey,
+      long roleAt,
+      boolean elevated,
+      long generation,
+      int rejectionStreak) {
+    long privilege(String adminOpenid) {
+      return elevated
+              && adminOpenid != null
+              && !adminOpenid.isBlank()
+              && adminKey.equals(Keys.join(adminOpenid))
+          ? generation
+          : 0;
+    }
+  }
+
+  private record Context(String key, String messageId, int sequence, long expiresAt) {}
+
   private final JdbcDatabase db;
   private final java.util.function.BooleanSupplier available;
 
@@ -49,36 +80,289 @@ public final class JdbcOutboundStore implements OutboundStore {
         });
   }
 
-  public synchronized Reply claimReply(String chatKey, String messageId, long now) {
+  public synchronized Reply claimReply(
+      String chatKey, String messageId, long now, Integer expectedSequence, Set<String> excluded) {
+    return claim(chatKey, messageId, now, null, expectedSequence, excluded);
+  }
+
+  public synchronized Reply claimGroupReply(
+      GroupReply group,
+      String messageId,
+      long now,
+      Integer expectedSequence,
+      Set<String> excluded) {
+    return claim(group.chatKey(), messageId, now, group, expectedSequence, excluded);
+  }
+
+  private Reply claim(
+      String chatKey,
+      String messageId,
+      long now,
+      GroupReply group,
+      Integer expectedSequence,
+      Set<String> excluded) {
     requireLease();
     return db.transaction.execute(
         tx -> {
+          int maximum = 0;
+          if (group != null) {
+            var policy = groupPolicy(chatKey);
+            if (group.automatic() && !policy.fullMode()) return null;
+            maximum = groupQuota(policy, group);
+          }
+          String limit = group == null ? "maximum" : Integer.toString(maximum);
+          List<Object> parameters = new ArrayList<>();
+          parameters.add(chatKey);
+          parameters.add(now);
+          String filter = "";
+          if (messageId != null) {
+            filter = " AND reply_key=?";
+            parameters.add(Keys.join(chatKey, messageId));
+          } else if (!excluded.isEmpty()) {
+            filter =
+                " AND reply_key NOT IN ("
+                    + String.join(",", Collections.nCopies(excluded.size(), "?"))
+                    + ")";
+            for (String id : excluded) parameters.add(Keys.join(chatKey, id));
+          }
           var candidates =
               db.jdbc.query(
                   "SELECT reply_key,message_id,next_seq,expires_at FROM astra_reply_contexts"
-                      + " WHERE chat_key=? AND expires_at>? AND next_seq<maximum"
-                      + (messageId == null ? "" : " AND reply_key=?")
-                      + " ORDER BY expires_at,reply_key LIMIT 1",
-                  (r, n) ->
-                      new Object[] {r.getString(1), r.getString(2), r.getInt(3), r.getLong(4)},
-                  messageId == null
-                      ? new Object[] {chatKey, now}
-                      : new Object[] {
-                        chatKey, now, top.hetaoawa.astra.api.Keys.join(chatKey, messageId)
-                      });
+                      + " WHERE chat_key=? AND expires_at>? AND next_seq<"
+                      + limit
+                      + filter
+                      + " ORDER BY expires_at DESC,reply_key LIMIT 1",
+                  (r, n) -> new Context(r.getString(1), r.getString(2), r.getInt(3), r.getLong(4)),
+                  parameters.toArray());
           for (var row : candidates) {
-            int sequence = (Integer) row[2] + 1;
+            int sequence = row.sequence() + 1;
+            if (expectedSequence != null && sequence != expectedSequence)
+              throw new PlatformException(
+                  "msg_seq does not match the next unused reply sequence",
+                  0,
+                  "REPLY_SEQUENCE_MISMATCH",
+                  "",
+                  true,
+                  null);
             if (db.jdbc.update(
                     "UPDATE astra_reply_contexts SET next_seq=? WHERE reply_key=? AND next_seq=?"
-                        + " AND expires_at>? AND next_seq<maximum",
+                        + " AND expires_at>? AND next_seq<"
+                        + limit,
                     sequence,
-                    row[0],
-                    row[2],
+                    row.key(),
+                    row.sequence(),
                     now)
-                == 1) return new Reply((String) row[1], sequence, (Long) row[3]);
+                == 1) return new Reply(row.messageId(), sequence, row.expiresAt());
           }
           return null;
         });
+  }
+
+  public synchronized void observeGroupReply(
+      String chatKey,
+      String messageId,
+      long occurredAt,
+      long expiresAt,
+      boolean fullMode,
+      String adminOpenid,
+      Boolean adminHasRole,
+      GroupSender sender) {
+    requireLease();
+    db.transaction.executeWithoutResult(
+        tx -> {
+          rememberReply(chatKey, messageId, expiresAt, BASE_GROUP_QUOTA);
+          if (sender != null)
+            db.jdbc.update(
+                "UPDATE astra_reply_contexts SET sender_user_openid=COALESCE(sender_user_openid,?),"
+                    + "sender_union_openid=COALESCE(sender_union_openid,?) WHERE reply_key=?",
+                sender.userOpenid(),
+                sender.unionOpenid(),
+                Keys.join(chatKey, messageId));
+          var old = groupPolicy(chatKey);
+          var next = old;
+          // When timestamps tie, prefer the observation that grants fewer capabilities.
+          if (occurredAt > old.modeAt()
+              || occurredAt == old.modeAt() && !fullMode && old.fullMode())
+            next =
+                new GroupPolicy(
+                    occurredAt,
+                    fullMode,
+                    old.adminKey(),
+                    old.roleAt(),
+                    old.elevated(),
+                    old.generation(),
+                    old.rejectionStreak());
+          if (adminHasRole != null && adminOpenid != null && !adminOpenid.isBlank()) {
+            String adminKey = Keys.join(adminOpenid);
+            boolean sameAdmin = old.adminKey().equals(adminKey);
+            if (!sameAdmin
+                || occurredAt > old.roleAt()
+                || occurredAt == old.roleAt() && !adminHasRole && old.elevated()) {
+              boolean samePrivilege = sameAdmin && old.elevated() == adminHasRole;
+              next =
+                  new GroupPolicy(
+                      next.modeAt(),
+                      next.fullMode(),
+                      adminKey,
+                      occurredAt,
+                      adminHasRole,
+                      samePrivilege ? old.generation() : old.generation() + 1,
+                      samePrivilege ? old.rejectionStreak() : 0);
+            }
+          }
+          if (!next.equals(old)) saveGroupPolicy(chatKey, old == UNKNOWN, next);
+        });
+  }
+
+  public synchronized GroupSender groupSender(String chatKey, String messageId, long now) {
+    return db
+        .jdbc
+        .query(
+            "SELECT sender_user_openid,sender_union_openid FROM astra_reply_contexts"
+                + " WHERE reply_key=? AND expires_at>?",
+            (r, n) -> new GroupSender(r.getString(1), r.getString(2)),
+            Keys.join(chatKey, messageId),
+            now)
+        .stream()
+        .findFirst()
+        .orElse(null);
+  }
+
+  public synchronized long startGroupReply(String jobId, GroupReply group, Reply reply, long now) {
+    requireLease();
+    return db.transaction.execute(
+        tx -> {
+          var policy = validateGroupReply(group, reply, now);
+          return start(jobId) ? policy.privilege(group.adminOpenid()) : -1L;
+        });
+  }
+
+  public synchronized void checkGroupReply(GroupReply group, Reply reply, long now) {
+    requireLease();
+    validateGroupReply(group, reply, now);
+  }
+
+  private GroupPolicy validateGroupReply(GroupReply group, Reply reply, long now) {
+    var policy = groupPolicy(group.chatKey());
+    if (group.automatic() && !policy.fullMode() || reply.sequence() > groupQuota(policy, group))
+      throw new PlatformException(
+          "Group reply is no longer allowed by the current mode or quota",
+          0,
+          "REPLY_UNAVAILABLE",
+          "",
+          true,
+          null);
+    var contexts =
+        db.jdbc.query(
+            "SELECT expires_at FROM astra_reply_contexts WHERE reply_key=?",
+            (r, n) -> r.getLong(1),
+            Keys.join(group.chatKey(), reply.messageId()));
+    if (reply.expiresAt() <= now || contexts.isEmpty() || contexts.getFirst() <= now)
+      throw new PlatformException(
+          "Passive reply expired before transmission", 0, "REPLY_EXPIRED", "", true, null);
+    return policy;
+  }
+
+  public synchronized boolean retryRejectedReply(
+      String jobId,
+      GroupReply group,
+      long generation,
+      boolean quotaRejected,
+      long now,
+      long expiresAt) {
+    requireLease();
+    return db.transaction.execute(
+        tx -> {
+          if (db.jdbc.update(
+                  "UPDATE astra_outbound SET state='PENDING' WHERE job_id=? AND state='STARTED'",
+                  jobId)
+              == 0) return false;
+          if (group != null)
+            recordGroupReplyOutcome(group, generation, quotaRejected, now, expiresAt);
+          return true;
+        });
+  }
+
+  public synchronized void finishGroupReply(
+      String jobId,
+      String state,
+      String result,
+      GroupReply group,
+      long generation,
+      boolean quotaRejected,
+      long now,
+      long expiresAt) {
+    db.transaction.executeWithoutResult(
+        tx -> {
+          if (finishJob(jobId, state, result) != 0)
+            recordGroupReplyOutcome(group, generation, quotaRejected, now, expiresAt);
+        });
+  }
+
+  private void recordGroupReplyOutcome(
+      GroupReply group, long generation, boolean quotaRejected, long now, long expiresAt) {
+    if (generation == 0) return;
+    var policy = groupPolicy(group.chatKey());
+    if (policy.privilege(group.adminOpenid()) != generation) return;
+    if (quotaRejected && now >= expiresAt) return;
+    int streak = quotaRejected ? policy.rejectionStreak() + 1 : 0;
+    boolean elevated = streak < REJECTIONS_BEFORE_DOWNGRADE;
+    saveGroupPolicy(
+        group.chatKey(),
+        false,
+        new GroupPolicy(
+            policy.modeAt(),
+            policy.fullMode(),
+            policy.adminKey(),
+            elevated ? policy.roleAt() : Math.max(now, policy.roleAt()),
+            elevated,
+            policy.generation(),
+            elevated ? streak : 0));
+  }
+
+  private static int groupQuota(GroupPolicy policy, GroupReply group) {
+    return policy.privilege(group.adminOpenid()) == 0 ? BASE_GROUP_QUOTA : ELEVATED_GROUP_QUOTA;
+  }
+
+  private GroupPolicy groupPolicy(String chatKey) {
+    return db
+        .jdbc
+        .query(
+            "SELECT mode_at,full_mode,admin_key,role_at,elevated,generation,rejection_streak"
+                + " FROM astra_group_reply_policy WHERE chat_key=?",
+            (r, n) ->
+                new GroupPolicy(
+                    r.getLong(1),
+                    r.getInt(2) != 0,
+                    r.getString(3),
+                    r.getLong(4),
+                    r.getInt(5) != 0,
+                    r.getLong(6),
+                    r.getInt(7)),
+            chatKey)
+        .stream()
+        .findFirst()
+        .orElse(UNKNOWN);
+  }
+
+  private void saveGroupPolicy(String chatKey, boolean insert, GroupPolicy policy) {
+    String sql =
+        insert
+            ? "INSERT INTO astra_group_reply_policy"
+                  + " (mode_at,full_mode,admin_key,role_at,elevated,generation,rejection_streak,chat_key)"
+                  + " VALUES(?,?,?,?,?,?,?,?)"
+            : "UPDATE astra_group_reply_policy SET mode_at=?,full_mode=?,admin_key=?,role_at=?,"
+                + "elevated=?,generation=?,rejection_streak=? WHERE chat_key=?";
+    db.jdbc.update(
+        sql,
+        policy.modeAt(),
+        policy.fullMode() ? 1 : 0,
+        policy.adminKey(),
+        policy.roleAt(),
+        policy.elevated() ? 1 : 0,
+        policy.generation(),
+        policy.rejectionStreak(),
+        chatKey);
   }
 
   public void reserve(String id, String bot, String owner) {
@@ -99,7 +383,11 @@ public final class JdbcOutboundStore implements OutboundStore {
   }
 
   public void finish(String id, String state, String result) {
-    db.jdbc.update(
+    finishJob(id, state, result);
+  }
+
+  private int finishJob(String id, String state, String result) {
+    return db.jdbc.update(
         "UPDATE astra_outbound SET state=?,result_json=? WHERE job_id=? AND state"
             + " IN('STARTED','PENDING')",
         state,

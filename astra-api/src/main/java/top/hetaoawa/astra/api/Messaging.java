@@ -5,7 +5,8 @@ import java.util.concurrent.CompletionStage;
 
 public interface Messaging {
   /**
-   * Group/C2C sends first reserve a usable received message ID, then fall back to active sending.
+   * C2C and full-mode group sends prefer the newest usable message ID in the conversation. If it
+   * becomes unusable, the send selects another ID or falls back to proactive delivery.
    */
   CompletionStage<ApiResponse> send(ChatRef chat, Map<String, Object> body);
 
@@ -13,6 +14,18 @@ public interface Messaging {
    * Always replies to this source; an expired or exhausted source fails without choosing another.
    */
   CompletionStage<ApiResponse> reply(MessageEvent source, Map<String, Object> body);
+
+  /** Replies privately to the verified sender of a group message, spending that message's quota. */
+  default CompletionStage<ApiResponse> replyPrivately(
+      MessageEvent source, String userOpenid, Map<String, Object> body) {
+    return java.util.concurrent.CompletableFuture.failedFuture(
+        new UnsupportedOperationException("Private group reply unavailable"));
+  }
+
+  default CompletionStage<ApiResponse> replyPrivately(
+      MessageEvent source, String userOpenid, MessagePayload body) {
+    return replyPrivately(source, userOpenid, body.toMap());
+  }
 
   CompletionStage<ApiResponse> recall(ChatRef chat, String messageId);
 

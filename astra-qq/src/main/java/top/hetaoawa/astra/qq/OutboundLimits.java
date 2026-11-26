@@ -88,6 +88,12 @@ public final class OutboundLimits {
     void check();
 
     boolean ready();
+
+    default void checkBeforeCharge() {}
+
+    default boolean replyReserved() {
+      return false;
+    }
   }
 
   private final BotId bot;
@@ -216,12 +222,13 @@ public final class OutboundLimits {
       Runnable beforeTransmission)
       throws InterruptedException {
     if (beforeTransmission instanceof Guard guard) guard.check();
-    Plan plan = plan(classify(method, path, external), body);
+    boolean replyReserved = beforeTransmission instanceof Guard guard && guard.replyReserved();
+    Plan plan = plan(classify(method, path, external), body, replyReserved);
     reject(plan, store.check(plan.charges(), clock.millis()));
     while (true) {
       if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
       if (clock.millis() >= plan.resetAt()) {
-        plan = plan(plan.request(), body);
+        plan = plan(plan.request(), body, replyReserved);
         reject(plan, store.check(plan.charges(), clock.millis()));
       }
       if (beforeTransmission instanceof Guard guard) {
@@ -236,6 +243,7 @@ public final class OutboundLimits {
         wait = delay(plan, now);
         if (wait == 0 && permits.tryAcquire()) {
           try {
+            if (beforeTransmission instanceof Guard guard) guard.checkBeforeCharge();
             var denied = store.reserve(plan.charges(), now);
             reject(plan, denied);
             commit(plan.windows(), now);
@@ -277,7 +285,7 @@ public final class OutboundLimits {
             rule));
   }
 
-  private Plan plan(Request r, Map<String, Object> body) {
+  private Plan plan(Request r, Map<String, Object> body, boolean replyReserved) {
     long now = clock.millis(),
         reset =
             Instant.ofEpochMilli(now)
@@ -351,12 +359,12 @@ public final class OutboundLimits {
                 "recall:" + period));
       } else if (passive) {
         String mid = QqJson.string(body.get("msg_id"));
-        if (!mid.isBlank())
+        if (!replyReserved && !mid.isBlank())
           q.add(
               new QuotaStore.Charge(
                   key("passive:" + (c2c ? "c2c" : "group"), Keys.join(r.target(), mid)),
                   c2c ? 4 : 5,
-                  now + Duration.ofMinutes(c2c ? 60 : 5).toMillis(),
+                  now + Duration.ofMinutes(60).toMillis(),
                   null,
                   "passive:" + (c2c ? "c2c" : "group")));
       } else {
