@@ -23,7 +23,7 @@ data/
 `config/application.yml` 由 [配置示例](../config/application.example.yml) 复制并修改。`data/` 中的数据库和锁文件在运行时创建。路径均相对于启动时的工作目录；更换目录时应一并检查配置、插件和数据路径。
 
 ```powershell
-java -jar release/astra-runtime-0.1.0.jar
+java -jar release/astra-runtime-0.1.2.jar
 ```
 
 默认读取当前目录的 `config/application.yml`。其他配置目录可通过 `--spring.config.additional-location=file:其他配置目录/` 指定。
