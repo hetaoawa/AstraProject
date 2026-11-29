@@ -2,17 +2,69 @@ package top.hetaoawa.astra.storage;
 
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.locks.ReentrantLock;
 import top.hetaoawa.astra.api.*;
 import top.hetaoawa.astra.core.*;
 
 public final class JdbcDirectory implements Directory, ObservationStore {
   private static final String DISSOLVED_SOURCE = "API:GROUP_DISSOLVED";
+  private static final int PROFILE_CACHE_CAPACITY = 10_000;
+  private static final int MEMBER_CACHE_CAPACITY = 20_000;
+  private static final int UNION_CACHE_CAPACITY = 10_000;
+  private static final int IDENTITY_LOCK_COUNT = 64;
+  private static final Duration DEFAULT_LAST_SEEN_WRITE_INTERVAL = Duration.ofMinutes(5);
+  private static final CachedProfile ABSENT_PROFILE = new CachedProfile(null, "", Long.MIN_VALUE);
+
+  private record CachedProfile(Profile profile, String displayName, long persistedLastSeen) {}
+
+  private record CachedMember(
+      String chatKey,
+      boolean active,
+      Map<String, Object> fields,
+      String source,
+      long lastSeen,
+      long persistedLastSeen) {}
+
+  private record CachedUnion(String scope, String entityType, String unionId) {}
+
   private final JdbcDatabase db;
   private final Map<BotId, BotPolicy> policies = new HashMap<>();
+  private final long lastSeenWriteIntervalMillis;
+  private final Map<String, CachedProfile> profileCache = boundedCache(PROFILE_CACHE_CAPACITY);
+  private final Map<String, CachedMember> memberCache = boundedCache(MEMBER_CACHE_CAPACITY);
+  private final Map<String, CachedUnion> unionCache = boundedCache(UNION_CACHE_CAPACITY);
+  private final ReentrantLock[] identityLocks = new ReentrantLock[IDENTITY_LOCK_COUNT];
 
   public JdbcDirectory(JdbcDatabase db, List<BotPolicy> list) {
+    this(db, list, DEFAULT_LAST_SEEN_WRITE_INTERVAL);
+  }
+
+  public JdbcDirectory(JdbcDatabase db, List<BotPolicy> list, Duration lastSeenWriteInterval) {
     this.db = db;
     list.forEach(p -> policies.put(p.bot(), p));
+    Arrays.setAll(identityLocks, ignored -> new ReentrantLock());
+    this.lastSeenWriteIntervalMillis =
+        lastSeenWriteInterval == null || lastSeenWriteInterval.isNegative()
+            ? 0L
+            : lastSeenWriteInterval.toMillis();
+  }
+
+  private static <V> Map<String, V> boundedCache(int maxSize) {
+    return Collections.synchronizedMap(
+        new LinkedHashMap<>(256, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<String, V> eldest) {
+            return size() > maxSize;
+          }
+        });
+  }
+
+  private static String displayNameOf(Map<String, Object> fields) {
+    return text(fields.getOrDefault(
+            "username",
+            fields.getOrDefault(
+                "name", fields.getOrDefault("group_name", fields.getOrDefault("nick", "")))))
+        .toLowerCase(Locale.ROOT);
   }
 
   private Profile profile(java.sql.ResultSet r) throws java.sql.SQLException {
@@ -29,12 +81,42 @@ public final class JdbcDirectory implements Directory, ObservationStore {
     return stored(id).filter(p -> !DISSOLVED_SOURCE.equals(p.source()));
   }
 
+  private static int lockIndex(Identity id) {
+    return Math.floorMod(id.hashCode(), IDENTITY_LOCK_COUNT);
+  }
+
+  private Optional<CachedProfile> storedEntry(Identity id) {
+    String key = id.key();
+    CachedProfile cached = profileCache.get(key);
+    if (cached == null) {
+      var lock = identityLocks[lockIndex(id)];
+      lock.lock();
+      try {
+        cached = profileCache.get(key);
+        if (cached == null) {
+          cached =
+              db.jdbc
+                  .query(
+                      "SELECT * FROM astra_profiles WHERE identity_key=?",
+                      (r, n) -> profile(r),
+                      key)
+                  .stream()
+                  .findFirst()
+                  .map(
+                      p ->
+                          new CachedProfile(p, displayNameOf(p.fields()), p.lastSeen().toEpochMilli()))
+                  .orElse(ABSENT_PROFILE);
+          profileCache.put(key, cached);
+        }
+      } finally {
+        lock.unlock();
+      }
+    }
+    return cached == ABSENT_PROFILE ? Optional.empty() : Optional.of(cached);
+  }
+
   private Optional<Profile> stored(Identity id) {
-    return db
-        .jdbc
-        .query("SELECT * FROM astra_profiles WHERE identity_key=?", (r, n) -> profile(r), id.key())
-        .stream()
-        .findFirst();
+    return storedEntry(id).map(CachedProfile::profile);
   }
 
   public boolean isGroupDissolved(Identity id) {
@@ -43,19 +125,36 @@ public final class JdbcDirectory implements Directory, ObservationStore {
   }
 
   private boolean isGroupDissolved(ChatRef chat) {
-    return chat.scene() == Scene.GROUP
-        && isGroupDissolved(new Identity(chat.bot(), EntityType.GROUP, "group_openid", chat.id()));
+    return chat.scene() == Scene.GROUP && isGroupDissolved(groupIdentity(chat));
+  }
+
+  private static Identity groupIdentity(ChatRef chat) {
+    return new Identity(chat.bot(), EntityType.GROUP, "group_openid", chat.id());
   }
 
   /** Retains only a durable exclusion marker so late observations cannot recreate the group. */
   public void dissolveGroup(Identity id) {
     if (id.type() != EntityType.GROUP || !id.kind().equals("group_openid"))
       throw new IllegalArgumentException("Expected group_openid group identity");
+    var lock = identityLocks[lockIndex(id)];
+    lock.lock();
+    try {
+      dissolveGroupLocked(id);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private void dissolveGroupLocked(Identity id) {
+    String groupChatKey = new ChatRef(id.bot(), Scene.GROUP, id.value(), "").key();
+    var oldEntry = storedEntry(id);
+    long now = System.currentTimeMillis();
+    long first = oldEntry.map(e -> e.profile().firstSeen().toEpochMilli()).orElse(now);
+    long last =
+        oldEntry.map(e -> Math.max(now, e.profile().lastSeen().toEpochMilli())).orElse(now);
     db.transaction.executeWithoutResult(
         tx -> {
-          var old = stored(id);
-          long now = System.currentTimeMillis();
-          if (old.isEmpty())
+          if (oldEntry.isEmpty())
             db.jdbc.update(
                 "INSERT INTO astra_profiles(identity_key,bot_key,entity_type,identity_json,"
                     + "fields_json,display_name,source,first_seen,last_seen,complete_flag)"
@@ -65,20 +164,31 @@ public final class JdbcDirectory implements Directory, ObservationStore {
                 id.type().name(),
                 JsonSupport.write(id),
                 DISSOLVED_SOURCE,
-                now,
-                now);
+                first,
+                last);
           else
             db.jdbc.update(
                 "UPDATE astra_profiles SET fields_json='{}',display_name='',source=?,"
                     + "last_seen=?,complete_flag=0 WHERE identity_key=?",
                 DISSOLVED_SOURCE,
-                Math.max(now, old.get().lastSeen().toEpochMilli()),
+                last,
                 id.key());
-          db.jdbc.update(
-              "DELETE FROM astra_members WHERE chat_key=?",
-              new ChatRef(id.bot(), Scene.GROUP, id.value(), "").key());
+          db.jdbc.update("DELETE FROM astra_members WHERE chat_key=?", groupChatKey);
           db.jdbc.update("DELETE FROM astra_union_links WHERE identity_key=?", id.key());
         });
+    Profile dissolved =
+        new Profile(
+            id,
+            Map.of(),
+            DISSOLVED_SOURCE,
+            Instant.ofEpochMilli(first),
+            Instant.ofEpochMilli(last),
+            false);
+    profileCache.put(id.key(), new CachedProfile(dissolved, "", last));
+    unionCache.remove(id.key());
+    synchronized (memberCache) {
+      memberCache.values().removeIf(m -> groupChatKey.equals(m.chatKey()));
+    }
   }
 
   public Page<Profile> search(BotId bot, EntityType type, String name, int offset, int limit) {
@@ -219,118 +329,215 @@ public final class JdbcDirectory implements Directory, ObservationStore {
       String union,
       ChatRef memberOf,
       boolean active) {
+    int identityIndex = lockIndex(id);
+    int groupIndex =
+        memberOf != null && memberOf.scene() == Scene.GROUP
+            ? lockIndex(groupIdentity(memberOf))
+            : identityIndex;
+    // Take both locks in index order so membership updates can share the group lock with dissolution.
+    var firstLock = identityLocks[Math.min(identityIndex, groupIndex)];
+    var secondLock = identityLocks[Math.max(identityIndex, groupIndex)];
+    firstLock.lock();
+    if (secondLock != firstLock) secondLock.lock();
+    try {
+      upsertLocked(id, fields, source, observed, union, memberOf, active);
+    } finally {
+      if (secondLock != firstLock) secondLock.unlock();
+      firstLock.unlock();
+    }
+  }
+
+  private void upsertLocked(
+      Identity id,
+      Map<String, Object> fields,
+      String source,
+      Instant observed,
+      String union,
+      ChatRef memberOf,
+      boolean active) {
+    var oldEntry = storedEntry(id);
+    var old = oldEntry.map(CachedProfile::profile);
+    if (old.map(p -> DISSOLVED_SOURCE.equals(p.source())).orElse(false)) return;
+    Map<String, Object> merged =
+        new LinkedHashMap<>(old.map(Profile::fields).orElse(Map.of()));
+    if (memberOf != null) merged.remove("member_nickname");
+    Set<String> relationshipFields =
+        Set.of("nick", "member_nickname", "roles", "member_role", "joined_at");
+    fields.forEach(
+        (k, v) -> {
+          if ((memberOf == null || !relationshipFields.contains(k))
+              && v != null
+              && (!(v instanceof String s) || !s.isBlank())
+              && (old.isEmpty()
+                  || !observed.isBefore(old.get().lastSeen())
+                  || !merged.containsKey(k))) merged.put(k, v);
+        });
+    long time = observed.toEpochMilli(),
+        first = old.map(p -> Math.min(time, p.firstSeen().toEpochMilli())).orElse(time),
+        last = old.map(p -> Math.max(time, p.lastSeen().toEpochMilli())).orElse(time);
+    String display = displayNameOf(merged);
+    boolean profileChanged =
+        oldEntry.isEmpty()
+            || !old.get().fields().equals(merged)
+            || !oldEntry.get().displayName().equals(display)
+            || !Objects.equals(old.get().source(), source)
+            || first != old.get().firstSeen().toEpochMilli();
+    boolean profileNeedsWrite =
+        profileChanged
+            || (last > oldEntry.get().persistedLastSeen()
+                && last - oldEntry.get().persistedLastSeen() >= lastSeenWriteIntervalMillis);
+
+    var policy = policies.get(id.bot());
+    CachedUnion nextUnion =
+        policy != null
+                && policy.unionEnabled()
+                && policy.unionScope() != null
+                && !policy.unionScope().isBlank()
+                && union != null
+                && !union.isBlank()
+            ? new CachedUnion(policy.unionScope(), id.type().name(), union)
+            : null;
+    boolean unionNeedsWrite = nextUnion != null && !nextUnion.equals(unionCache.get(id.key()));
+
+    boolean trackMember = memberOf != null && !isGroupDissolved(memberOf);
+    String relation = trackMember ? Keys.join(memberOf.key(), id.key()) : null;
+    CachedMember cachedMember = trackMember ? memberCache.get(relation) : null;
+    Map<String, Object> fastMembership = null;
+    boolean memberNeedsWrite = false;
+    if (trackMember) {
+      if (cachedMember == null) {
+        memberNeedsWrite = true;
+      } else {
+        fastMembership = new LinkedHashMap<>(cachedMember.fields());
+        Map<String, Object> target = fastMembership;
+        fields.forEach(
+            (k, v) -> {
+              if (relationshipFields.contains(k)
+                  && v != null
+                  && (!(v instanceof String s) || !s.isBlank())) target.put(k, v);
+            });
+        boolean memberChanged =
+            cachedMember.active() != active
+                || !cachedMember.fields().equals(fastMembership)
+                || !Objects.equals(cachedMember.source(), source);
+        if (time >= cachedMember.lastSeen())
+          memberNeedsWrite =
+              memberChanged
+                  || (time > cachedMember.persistedLastSeen()
+                      && time - cachedMember.persistedLastSeen() >= lastSeenWriteIntervalMillis);
+      }
+    }
+
+    Profile updatedProfile =
+        new Profile(
+            id,
+            Map.copyOf(merged),
+            source,
+            Instant.ofEpochMilli(first),
+            Instant.ofEpochMilli(last),
+            old.map(Profile::complete).orElse(false));
+
+    if (!profileNeedsWrite && !unionNeedsWrite && !memberNeedsWrite) {
+      profileCache.put(
+          id.key(),
+          new CachedProfile(updatedProfile, display, oldEntry.get().persistedLastSeen()));
+      if (trackMember && cachedMember != null && time > cachedMember.lastSeen())
+        memberCache.put(
+            relation,
+            new CachedMember(
+                memberOf.key(),
+                active,
+                Map.copyOf(fastMembership),
+                source,
+                time,
+                cachedMember.persistedLastSeen()));
+      return;
+    }
+
+    final boolean writeMember = memberNeedsWrite;
+    CachedMember[] persistedMember = new CachedMember[1];
     db.transaction.executeWithoutResult(
         tx -> {
-          var old = stored(id);
-          if (old.map(p -> DISSOLVED_SOURCE.equals(p.source())).orElse(false)) return;
-          Map<String, Object> merged =
-              new LinkedHashMap<>(old.map(Profile::fields).orElse(Map.of()));
-          if (memberOf != null) merged.remove("member_nickname");
-          Set<String> relationshipFields =
-              Set.of("nick", "member_nickname", "roles", "member_role", "joined_at");
-          fields.forEach(
-              (k, v) -> {
-                if ((memberOf == null || !relationshipFields.contains(k))
-                    && v != null
-                    && (!(v instanceof String s) || !s.isBlank())
-                    && (old.isEmpty()
-                        || !observed.isBefore(old.get().lastSeen())
-                        || !merged.containsKey(k))) merged.put(k, v);
-              });
-          long time = observed.toEpochMilli(),
-              first = old.map(p -> Math.min(time, p.firstSeen().toEpochMilli())).orElse(time),
-              last = old.map(p -> Math.max(time, p.lastSeen().toEpochMilli())).orElse(time);
-          String display =
-              text(merged.getOrDefault(
-                      "username",
-                      merged.getOrDefault(
-                          "name",
-                          merged.getOrDefault("group_name", merged.getOrDefault("nick", "")))))
-                  .toLowerCase(Locale.ROOT);
-          if (old.isEmpty())
-            db.jdbc.update(
-                "INSERT INTO"
-                    + " astra_profiles(identity_key,bot_key,entity_type,identity_json,fields_json,display_name,source,first_seen,last_seen,complete_flag)"
-                    + " VALUES(?,?,?,?,?,?,?,?,?,0)",
-                id.key(),
-                id.bot().key(),
-                id.type().name(),
-                JsonSupport.write(id),
-                JsonSupport.write(merged),
-                display,
-                source,
-                first,
-                last);
-          else
-            db.jdbc.update(
-                "UPDATE astra_profiles SET"
-                    + " fields_json=?,display_name=?,source=?,first_seen=?,last_seen=? WHERE"
-                    + " identity_key=? AND source<>?",
-                JsonSupport.write(merged),
-                display,
-                source,
-                first,
-                last,
-                id.key(),
-                DISSOLVED_SOURCE);
-          var policy = policies.get(id.bot());
-          if (policy != null
-              && policy.unionEnabled()
-              && policy.unionScope() != null
-              && !policy.unionScope().isBlank()
-              && union != null
-              && !union.isBlank()) {
+          if (profileNeedsWrite) {
+            if (old.isEmpty())
+              db.jdbc.update(
+                  "INSERT INTO"
+                      + " astra_profiles(identity_key,bot_key,entity_type,identity_json,fields_json,display_name,source,first_seen,last_seen,complete_flag)"
+                      + " VALUES(?,?,?,?,?,?,?,?,?,0)",
+                  id.key(),
+                  id.bot().key(),
+                  id.type().name(),
+                  JsonSupport.write(id),
+                  JsonSupport.write(merged),
+                  display,
+                  source,
+                  first,
+                  last);
+            else
+              db.jdbc.update(
+                  "UPDATE astra_profiles SET"
+                      + " fields_json=?,display_name=?,source=?,first_seen=?,last_seen=? WHERE"
+                      + " identity_key=? AND source<>?",
+                  JsonSupport.write(merged),
+                  display,
+                  source,
+                  first,
+                  last,
+                  id.key(),
+                  DISSOLVED_SOURCE);
+          }
+          if (unionNeedsWrite) {
             int count =
                 db.jdbc.update(
                     "UPDATE astra_union_links SET scope_name=?,entity_type=?,union_id=? WHERE"
                         + " identity_key=?",
-                    policy.unionScope(),
-                    id.type().name(),
-                    union,
+                    nextUnion.scope(),
+                    nextUnion.entityType(),
+                    nextUnion.unionId(),
                     id.key());
             if (count == 0)
               db.jdbc.update(
                   "INSERT INTO astra_union_links(identity_key,scope_name,entity_type,union_id)"
                       + " VALUES(?,?,?,?)",
                   id.key(),
-                  policy.unionScope(),
-                  id.type().name(),
-                  union);
+                  nextUnion.scope(),
+                  nextUnion.entityType(),
+                  nextUnion.unionId());
           }
-          if (memberOf != null && !isGroupDissolved(memberOf)) {
-            String relation = Keys.join(memberOf.key(), id.key());
-            var membership = new LinkedHashMap<String, Object>();
-            db
-                .jdbc
-                .query(
-                    "SELECT fields_json FROM astra_members WHERE relation_key=?",
-                    (r, n) -> JsonSupport.map(r.getString(1)),
-                    relation)
-                .stream()
-                .findFirst()
-                .ifPresent(membership::putAll);
+          if (trackMember && writeMember) {
+            CachedMember existing = cachedMember;
+            if (existing == null) {
+              existing =
+                  db.jdbc
+                      .query(
+                          "SELECT fields_json,active_flag,source,last_seen FROM astra_members WHERE"
+                              + " relation_key=?",
+                          (r, n) ->
+                              new CachedMember(
+                                  memberOf.key(),
+                                  r.getInt(2) != 0,
+                                  JsonSupport.map(r.getString(1)),
+                                  r.getString(3),
+                                  r.getLong(4),
+                                  r.getLong(4)),
+                          relation)
+                      .stream()
+                      .findFirst()
+                      .orElse(null);
+            }
+            if (existing != null && time < existing.lastSeen()) {
+              persistedMember[0] = existing;
+              return;
+            }
+            var membership = new LinkedHashMap<>(existing == null ? Map.of() : existing.fields());
             fields.forEach(
                 (k, v) -> {
                   if (relationshipFields.contains(k)
                       && v != null
                       && (!(v instanceof String s) || !s.isBlank())) membership.put(k, v);
                 });
-            int count =
-                db.jdbc.update(
-                    "UPDATE astra_members SET active_flag=?,last_seen=?,fields_json=?,source=?"
-                        + " WHERE relation_key=? AND last_seen<=?",
-                    active ? 1 : 0,
-                    time,
-                    JsonSupport.write(membership),
-                    source,
-                    relation,
-                    time);
-            if (count == 0
-                && db.jdbc.queryForObject(
-                        "SELECT COUNT(*) FROM astra_members WHERE relation_key=?",
-                        Integer.class,
-                        relation)
-                    == 0)
+            String membershipJson = JsonSupport.write(membership);
+            if (existing == null) {
               db.jdbc.update(
                   "INSERT INTO"
                       + " astra_members(relation_key,chat_key,member_key,active_flag,last_seen,fields_json,source,chat_json,member_json)"
@@ -340,12 +547,32 @@ public final class JdbcDirectory implements Directory, ObservationStore {
                   id.key(),
                   active ? 1 : 0,
                   time,
-                  JsonSupport.write(membership),
+                  membershipJson,
                   source,
                   JsonSupport.write(memberOf),
                   JsonSupport.write(id));
+            } else {
+              db.jdbc.update(
+                  "UPDATE astra_members SET active_flag=?,last_seen=?,fields_json=?,source=?"
+                      + " WHERE relation_key=? AND last_seen<=?",
+                  active ? 1 : 0,
+                  time,
+                  membershipJson,
+                  source,
+                  relation,
+                  time);
+            }
+            persistedMember[0] =
+                new CachedMember(memberOf.key(), active, Map.copyOf(membership), source, time, time);
           }
         });
+
+    long persistedProfileLastSeen =
+        profileNeedsWrite ? last : oldEntry.get().persistedLastSeen();
+    profileCache.put(
+        id.key(), new CachedProfile(updatedProfile, display, persistedProfileLastSeen));
+    if (unionNeedsWrite) unionCache.put(id.key(), nextUnion);
+    if (persistedMember[0] != null) memberCache.put(relation, persistedMember[0]);
   }
 
   @SuppressWarnings("unchecked")
@@ -483,16 +710,14 @@ public final class JdbcDirectory implements Directory, ObservationStore {
       PlatformMember member, String source, Instant time, ChatRef chat, boolean present) {
     if (member == null || member.identity() == null) return;
     var fields = new LinkedHashMap<String, Object>();
-    for (String key :
-        List.of(
-            "username",
-            "avatar",
-            "bot",
-            "member_role",
-            "member_nickname",
-            "nick",
-            "roles",
-            "joined_at")) if (member.raw().get(key) != null) fields.put(key, member.raw().get(key));
+    if (member.username() != null) fields.put("username", member.username());
+    if (member.avatar() != null) fields.put("avatar", member.avatar());
+    if (member.bot() != null) fields.put("bot", member.bot());
+    if (member.memberRole() != null) fields.put("member_role", member.memberRole());
+    if (member.memberNickname() != null) fields.put("member_nickname", member.memberNickname());
+    if (member.nick() != null) fields.put("nick", member.nick());
+    if (!member.roles().isEmpty()) fields.put("roles", member.roles());
+    if (member.joinedAt() != null) fields.put("joined_at", member.joinedAt().toString());
     upsert(member.identity(), fields, source, time, member.unionOpenid(), chat, present);
   }
 

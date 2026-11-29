@@ -102,14 +102,7 @@ public final class JdbcLedger implements ProcessingStore {
   }
 
   public void cleanup(long before) {
-    db.transaction.executeWithoutResult(
-        tx -> {
-          db.jdbc.update(
-              "DELETE FROM astra_handlers WHERE event_key IN(SELECT event_key FROM astra_events"
-                  + " WHERE completed_at<? AND state<>'PENDING')",
-              before);
-          db.jdbc.update(
-              "DELETE FROM astra_events WHERE completed_at<? AND state<>'PENDING'", before);
-        });
+    db.deleteInBatches(
+        "astra_events", "event_key", "completed_at<? AND state<>'PENDING'", before, "astra_handlers");
   }
 }

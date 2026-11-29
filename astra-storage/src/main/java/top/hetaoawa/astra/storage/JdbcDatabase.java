@@ -9,6 +9,7 @@ import org.springframework.jdbc.datasource.*;
 import org.springframework.transaction.support.*;
 
 public final class JdbcDatabase implements AutoCloseable {
+  static final int CLEANUP_BATCH_SIZE = 256;
   private final HikariDataSource source;
   public final JdbcTemplate jdbc;
   public final TransactionTemplate transaction;
@@ -26,6 +27,12 @@ public final class JdbcDatabase implements AutoCloseable {
     c.setPoolName("astra-store");
     c.setConnectionTimeout(10000);
     if (this.dialect.equals("sqlite")) c.setConnectionInitSql("PRAGMA busy_timeout=10000");
+    if (this.dialect.equals("mysql")) {
+      addMysqlPropertyIfAbsent(c, url, "useLocalSessionState", "true");
+      addMysqlPropertyIfAbsent(c, url, "cachePrepStmts", "true");
+      addMysqlPropertyIfAbsent(c, url, "prepStmtCacheSize", "250");
+      addMysqlPropertyIfAbsent(c, url, "prepStmtCacheSqlLimit", "2048");
+    }
     source = new HikariDataSource(c);
     jdbc = new JdbcTemplate(source);
     transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
@@ -41,7 +48,7 @@ public final class JdbcDatabase implements AutoCloseable {
     jdbc.execute(
         "CREATE TABLE IF NOT EXISTS astra_schema_version(version INTEGER NOT NULL PRIMARY KEY)");
     var v = jdbc.query("SELECT version FROM astra_schema_version", (rs, n) -> rs.getInt(1));
-    if (v.size() > 1 || !v.isEmpty() && (v.getFirst() < 1 || v.getFirst() > 6))
+    if (v.size() > 1 || !v.isEmpty() && (v.getFirst() < 1 || v.getFirst() > 8))
       throw new IllegalStateException("Unsupported Astra schema version");
     int current = v.isEmpty() ? 0 : v.getFirst();
     if (current == 0) {
@@ -110,7 +117,55 @@ public final class JdbcDatabase implements AutoCloseable {
                 "UPDATE astra_reply_contexts SET expires_at=expires_at+3300000 WHERE maximum=5");
             jdbc.update("UPDATE astra_schema_version SET version=6 WHERE version=5");
           });
+      current = 6;
     }
+    if (current == 6) {
+      script("V7__query_and_cleanup_indexes.sql");
+      jdbc.update("UPDATE astra_schema_version SET version=7 WHERE version=6");
+      current = 7;
+    }
+    if (current == 7) {
+      script("V8__quota_cleanup_indexes.sql");
+      jdbc.update("UPDATE astra_schema_version SET version=8 WHERE version=7");
+    }
+  }
+
+  int deleteInBatches(String table, String key, String filter, long cutoff, String dependentTable) {
+    int total = 0;
+    while (!Thread.currentThread().isInterrupted()) {
+      int count = deleteBatch(table, key, filter, cutoff, dependentTable);
+      total += count;
+      if (count < CLEANUP_BATCH_SIZE) break;
+    }
+    return total;
+  }
+
+  int deleteBatch(String table, String key, String filter, long cutoff, String dependentTable) {
+    return transaction.execute(
+        tx -> {
+          // Lock the selected rows on servers with concurrent writers until both deletes commit.
+          String locking = dialect.equals("sqlite") ? "" : " FOR UPDATE";
+          var keys =
+              jdbc.queryForList(
+                  "SELECT " + key + " FROM " + table + " WHERE " + filter + " LIMIT "
+                      + CLEANUP_BATCH_SIZE + locking,
+                  String.class,
+                  cutoff);
+          if (keys.isEmpty()) return 0;
+          String byKey = " WHERE " + key + " IN (" + placeholders(keys.size()) + ")";
+          Object[] args = keys.toArray();
+          if (dependentTable != null) jdbc.update("DELETE FROM " + dependentTable + byKey, args);
+          return jdbc.update("DELETE FROM " + table + byKey, args);
+        });
+  }
+
+  static String placeholders(int count) {
+    return String.join(",", Collections.nCopies(count, "?"));
+  }
+
+  private static void addMysqlPropertyIfAbsent(
+      HikariConfig config, String url, String key, String value) {
+    if (url == null || !url.contains(key + "=")) config.addDataSourceProperty(key, value);
   }
 
   private void script(String name) {
@@ -122,6 +177,18 @@ public final class JdbcDatabase implements AutoCloseable {
               java.util.regex.Pattern.compile("(?is)^\\s*ALTER TABLE (\\w+) ADD COLUMN (\\w+).*?")
                   .matcher(sql);
           if (alter.matches() && columnExists(alter.group(1), alter.group(2))) continue;
+          var createIndex =
+              java.util.regex.Pattern.compile(
+                      "(?is)^\\s*CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(\\w+)\\s+ON\\s+(\\w+).*?")
+                  .matcher(sql);
+          if (createIndex.matches() && indexExists(createIndex.group(2), createIndex.group(1)))
+            continue;
+          var alterIndex =
+              java.util.regex.Pattern.compile(
+                      "(?is)^\\s*ALTER\\s+TABLE\\s+(\\w+)\\s+ADD\\s+(?:UNIQUE\\s+)?INDEX\\s+(\\w+).*?")
+                  .matcher(sql);
+          if (alterIndex.matches() && indexExists(alterIndex.group(1), alterIndex.group(2)))
+            continue;
           jdbc.execute(sql);
         }
     } catch (IOException e) {
@@ -134,6 +201,22 @@ public final class JdbcDatabase implements AutoCloseable {
         var fields =
             connection.getMetaData().getColumns(connection.getCatalog(), null, table, column)) {
       return fields.next();
+    } catch (java.sql.SQLException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private boolean indexExists(String table, String index) {
+    try (var connection = source.getConnection();
+        var indexes =
+            connection
+                .getMetaData()
+                .getIndexInfo(connection.getCatalog(), null, table, false, false)) {
+      while (indexes.next()) {
+        String existing = indexes.getString("INDEX_NAME");
+        if (existing != null && existing.equalsIgnoreCase(index)) return true;
+      }
+      return false;
     } catch (java.sql.SQLException e) {
       throw new IllegalStateException(e);
     }

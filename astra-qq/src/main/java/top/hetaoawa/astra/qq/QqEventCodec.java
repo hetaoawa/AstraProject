@@ -9,11 +9,34 @@ import top.hetaoawa.astra.api.*;
 import top.hetaoawa.astra.core.*;
 
 public final class QqEventCodec implements EventCodec {
+  private static final Set<String> MESSAGE_EVENT_TYPES =
+      Set.of(
+          "GROUP_AT_MESSAGE_CREATE",
+          "GROUP_MESSAGE_CREATE",
+          "C2C_MESSAGE_CREATE",
+          "AT_MESSAGE_CREATE",
+          "MESSAGE_CREATE",
+          "DIRECT_MESSAGE_CREATE");
+
   public String encode(Event event) {
     Map<String, Object> json = new LinkedHashMap<>();
     json.put("kind", event.getClass().getSimpleName());
     json.put("data", event.data());
-    if (event instanceof MessageEvent m) json.put("message", m.message());
+    if (event instanceof MessageEvent m) {
+      var msg = m.message();
+      if (msg.content() != null
+          && !msg.raw().isEmpty()
+          && MESSAGE_EVENT_TYPES.contains(m.data().platformType())
+          && msg.raw().equals(m.data().raw())) {
+        Map<String, Object> compact = new LinkedHashMap<>();
+        compact.put("id", msg.id());
+        compact.put("index", msg.index());
+        compact.put("text", msg.text());
+        compact.put("toMe", msg.toMe());
+        json.put("messageCompact", true);
+        json.put("message", compact);
+      } else json.put("message", msg);
+    }
     if (event instanceof RequestEvent r) json.put("request", r.request());
     if (event instanceof NoticeEvent n) {
       json.put("memberChange", n.memberChange());
@@ -37,8 +60,21 @@ public final class QqEventCodec implements EventCodec {
       var node = QqJson.MAPPER.readTree(json);
       var data = QqJson.MAPPER.treeToValue(node.get("data"), EventData.class);
       return switch (node.get("kind").asText()) {
-        case "MessageEvent" ->
-            new MessageEvent(data, QqJson.MAPPER.treeToValue(node.get("message"), Message.class));
+        case "MessageEvent" -> {
+          var msgNode = node.get("message");
+          Message msg =
+              node.path("messageCompact").asBoolean(false)
+                  ? reconstructMessage(
+                      data.chat(),
+                      data.key(),
+                      msgNode.path("id").asText(""),
+                      msgNode.path("index").asText(""),
+                      msgNode.path("text").asText(""),
+                      msgNode.path("toMe").asBoolean(false),
+                      data.raw())
+                  : QqJson.MAPPER.treeToValue(msgNode, Message.class);
+          yield new MessageEvent(data, msg);
+        }
         case "MessageRecallEvent" ->
             new MessageRecallEvent(
                 data,
@@ -78,6 +114,81 @@ public final class QqEventCodec implements EventCodec {
     } catch (Exception e) {
       throw new IllegalArgumentException("Invalid queued event", e);
     }
+  }
+
+  @Override
+  public String encodeMessage(ChatRef chat, String eventKey, Message message, boolean outgoing) {
+    if (outgoing || message == null || message.content() == null || message.raw().isEmpty())
+      return null;
+    Map<String, Object> compact = new LinkedHashMap<>();
+    compact.put("_astra_v", 2);
+    compact.put("id", message.id());
+    compact.put("index", message.index());
+    compact.put("text", message.text());
+    compact.put("toMe", message.toMe());
+    compact.put("raw", message.raw());
+    return QqJson.write(compact);
+  }
+
+  @Override
+  public Message decodeMessage(ChatRef chat, String eventKey, String json) {
+    try {
+      var node = QqJson.MAPPER.readTree(json);
+      if (node.path("_astra_v").asInt(0) == 2) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> raw =
+            node.hasNonNull("raw")
+                ? QqJson.MAPPER.treeToValue(node.get("raw"), Map.class)
+                : Map.of();
+        return reconstructMessage(
+            chat,
+            eventKey,
+            node.path("id").asText(""),
+            node.path("index").asText(""),
+            node.path("text").asText(""),
+            node.path("toMe").asBoolean(false),
+            raw);
+      }
+      return QqJson.MAPPER.treeToValue(node, Message.class);
+    } catch (Exception e) {
+      throw new IllegalArgumentException("Invalid stored message JSON", e);
+    }
+  }
+
+  public static Message reconstructMessage(
+      ChatRef chat,
+      String eventKey,
+      String id,
+      String index,
+      String text,
+      boolean toMe,
+      Map<String, Object> raw) {
+    Map<String, Object> payload = raw == null ? Map.of() : raw;
+    return new Message(
+        id,
+        index,
+        text,
+        buildSegments(text, payload),
+        toMe,
+        payload,
+        QqMessageParser.parse(chat.bot(), chat.scene(), payload, eventKey));
+  }
+
+  private static List<Message.Segment> buildSegments(String text, Map<String, Object> raw) {
+    var segments = new ArrayList<Message.Segment>();
+    if (text != null && !text.isEmpty()) segments.add(new Message.Segment("text", Map.of("text", text)));
+    for (String field : List.of("attachments", "mentions", "msg_elements"))
+      if (raw.get(field) instanceof List<?> list)
+        for (Object item : list) segments.add(new Message.Segment(field, QqJson.object(item)));
+    for (String field : List.of("ark_data", "embeds", "message_reference"))
+      if (raw.containsKey(field))
+        segments.add(
+            new Message.Segment(
+                field,
+                raw.get(field) instanceof Map<?, ?>
+                    ? QqJson.object(raw.get(field))
+                    : Map.of("value", raw.get(field))));
+    return segments;
   }
 
   public Event normalize(BotId bot, Map<String, Object> payload) {
@@ -169,15 +280,7 @@ public final class QqEventCodec implements EventCodec {
     String platformId = QqJson.string(payload.get("id"));
     String messageId = QqJson.string(target.get("id"));
     String index = index(target);
-    boolean message =
-        Set.of(
-                "GROUP_AT_MESSAGE_CREATE",
-                "GROUP_MESSAGE_CREATE",
-                "C2C_MESSAGE_CREATE",
-                "AT_MESSAGE_CREATE",
-                "MESSAGE_CREATE",
-                "DIRECT_MESSAGE_CREATE")
-            .contains(type);
+    boolean message = MESSAGE_EVENT_TYPES.contains(type);
     String key =
         message
             ? Keys.join("message", chat.key(), messageId, index)
@@ -189,31 +292,10 @@ public final class QqEventCodec implements EventCodec {
     EventData data = new EventData(key, type, platformId, chat, actor, time, raw);
     if (message) {
       if (messageId.isBlank()) throw new IllegalArgumentException("Message ID missing");
-      var segments = new ArrayList<Message.Segment>();
       String text = QqJson.string(raw.get("content"));
-      if (!text.isEmpty()) segments.add(new Message.Segment("text", Map.of("text", text)));
-      for (String field : List.of("attachments", "mentions", "msg_elements"))
-        if (raw.get(field) instanceof List<?> list)
-          for (Object item : list) segments.add(new Message.Segment(field, QqJson.object(item)));
-      for (String field : List.of("ark_data", "embeds", "message_reference"))
-        if (raw.containsKey(field))
-          segments.add(
-              new Message.Segment(
-                  field,
-                  raw.get(field) instanceof Map<?, ?>
-                      ? QqJson.object(raw.get(field))
-                      : Map.of("value", raw.get(field))));
       boolean toMe = scene == Scene.C2C || scene == Scene.CHANNEL_DM || type.contains("AT_MESSAGE");
       return new MessageEvent(
-          data,
-          new Message(
-              messageId,
-              index,
-              text,
-              segments,
-              toMe,
-              raw,
-              QqMessageParser.parse(bot, scene, raw, key)));
+          data, reconstructMessage(chat, key, messageId, index, text, toMe, raw));
     }
     if (recall)
       return new MessageRecallEvent(

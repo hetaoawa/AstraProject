@@ -1,0 +1,10 @@
+CREATE INDEX IF NOT EXISTS astra_history_chat_msg ON astra_history(chat_key,message_id,occurred_at DESC);
+CREATE INDEX IF NOT EXISTS astra_history_chat_bot_recall_desc ON astra_history(chat_key,bot_key,recalled_flag,occurred_at DESC,record_key DESC);
+CREATE INDEX IF NOT EXISTS astra_history_occurred ON astra_history(occurred_at);
+CREATE INDEX IF NOT EXISTS astra_msg_idx_chat_hash ON astra_message_indexes(chat_key,index_hash);
+CREATE INDEX IF NOT EXISTS astra_msg_idx_record ON astra_message_indexes(record_key);
+CREATE INDEX IF NOT EXISTS astra_events_completed ON astra_events(completed_at);
+CREATE INDEX IF NOT EXISTS astra_reply_contexts_expires ON astra_reply_contexts(expires_at);
+CREATE INDEX IF NOT EXISTS astra_outbound_created ON astra_outbound(created_at);
+CREATE INDEX IF NOT EXISTS astra_reply_sequences_expires ON astra_reply_sequences(expires_at);
+CREATE INDEX IF NOT EXISTS astra_archive_received ON astra_event_archive(received_at);

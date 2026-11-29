@@ -107,15 +107,16 @@ public final class JdbcQuotaStore implements QuotaStore {
           expiresAt);
   }
 
-  public synchronized void cleanup(long now) {
-    db.transaction.executeWithoutResult(
-        tx -> {
-          db.jdbc.update(
-              "DELETE FROM astra_quota_members WHERE quota_key IN (SELECT quota_key FROM"
-                  + " astra_quotas WHERE expires_at<=?)",
-              now);
-          db.jdbc.update("DELETE FROM astra_quotas WHERE expires_at<=?", now);
-          db.jdbc.update("DELETE FROM astra_rate_state WHERE expires_at<=?", now);
-        });
+  public void cleanup(long now) {
+    while (!Thread.currentThread().isInterrupted()
+        && deleteExpiredQuotaBatch(now) == JdbcDatabase.CLEANUP_BATCH_SIZE) {
+      // Release the quota monitor as well as the connection between batches.
+    }
+    db.deleteInBatches("astra_rate_state", "state_key", "expires_at<=?", now, null);
+  }
+
+  private synchronized int deleteExpiredQuotaBatch(long now) {
+    return db.deleteBatch(
+        "astra_quotas", "quota_key", "expires_at<=?", now, "astra_quota_members");
   }
 }

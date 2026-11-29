@@ -110,8 +110,8 @@ public final class JdbcEventArchive implements EventArchive {
 
   public void cleanup(Duration retention) {
     if (!retention.isNegative() && !retention.isZero())
-      db.jdbc.update(
-          "DELETE FROM astra_event_archive WHERE received_at<?",
-          Instant.now().minus(retention).toEpochMilli());
+      db.deleteInBatches(
+          "astra_event_archive", "receipt_id", "received_at<?",
+          Instant.now().minus(retention).toEpochMilli(), null);
   }
 }

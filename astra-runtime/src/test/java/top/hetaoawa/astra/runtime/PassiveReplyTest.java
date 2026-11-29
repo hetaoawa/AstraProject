@@ -301,7 +301,7 @@ class PassiveReplyTest {
     for (int i = 0; i < 2; i++) {
       try (var db = new JdbcDatabase("sqlite", url, "", "")) {
         assertEquals(
-            6, db.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
+            8, db.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
         assertEquals(
             1,
             db.jdbc.queryForObject(

@@ -67,10 +67,10 @@ final class GroupDirectory implements Directory {
     return id.type() == EntityType.GROUP && id.kind().equals("group_openid");
   }
 
-  private boolean due(Identity id) {
+  private boolean due(Identity id, Optional<Profile> profile) {
     var now = Instant.now();
     if (now.isBefore(retryAfter.getOrDefault(id, Instant.MIN))) return false;
-    var updated = cache.find(id).map(p -> p.fields().get("group_info_updated_at")).orElse(null);
+    var updated = profile.map(p -> p.fields().get("group_info_updated_at")).orElse(null);
     return !(updated instanceof Number stamp)
         || !now.isBefore(Instant.ofEpochMilli(stamp.longValue()).plus(MAX_AGE));
   }
@@ -86,16 +86,22 @@ final class GroupDirectory implements Directory {
 
   private CompletableFuture<Optional<Profile>> refresh(Identity id, boolean force) {
     if (cache.isGroupDissolved(id)) return CompletableFuture.completedFuture(Optional.empty());
-    if (!force && !due(id)) return CompletableFuture.completedFuture(cache.find(id));
+    if (!force) {
+      var cached = cache.find(id);
+      if (!due(id, cached)) return CompletableFuture.completedFuture(cached);
+    }
     var result = new CompletableFuture<Optional<Profile>>();
     var existing = inFlight.putIfAbsent(id, result);
     if (existing != null) return existing;
     try {
       // Another request may have completed between the initial check and reservation.
-      if (!force && !due(id)) {
-        inFlight.remove(id, result);
-        result.complete(cache.find(id));
-        return result;
+      if (!force) {
+        var latest = cache.find(id);
+        if (!due(id, latest)) {
+          inFlight.remove(id, result);
+          result.complete(latest);
+          return result;
+        }
       }
       outbound
           .owned("astra:group-directory", id.bot())

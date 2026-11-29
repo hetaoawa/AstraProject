@@ -116,7 +116,7 @@ public final class AstraRuntime implements DisposableBean {
             outPolicies);
     inbound = queues.inbound();
     directory = new JdbcDirectory(db, policies);
-    history = new JdbcHistory(db, config.history().enabled());
+    history = new JdbcHistory(db, config.history().enabled(), codec);
     archive = new JdbcEventArchive(db, codec, config.eventArchive().enabled());
     ledger = new JdbcLedger(db);
     ledger.recoverInterrupted();
@@ -226,6 +226,7 @@ public final class AstraRuntime implements DisposableBean {
     maintenance.scheduleWithFixedDelay(
         () -> {
           try {
+            if (!lease.valid()) return;
             history.cleanup(Duration.ofDays(config.history().retentionDays()));
             outboundStore.cleanup(Instant.now().minus(Duration.ofDays(30)).toEpochMilli());
             quotaStore.cleanup(System.currentTimeMillis());
@@ -235,7 +236,7 @@ public final class AstraRuntime implements DisposableBean {
             LOG.warn("Maintenance failed; will run at the next interval", e);
           }
         },
-        1,
+        2,
         60,
         TimeUnit.MINUTES);
     if (config.console()) Thread.ofVirtual().name("astra-console").start(this::console);

@@ -40,7 +40,11 @@ class RecentProtocolTest {
       assertEquals(Instant.parse("2026-11-16T10:20:37Z"), event.data().occurredAt());
       assertEquals(event, codec.decode(codec.encode(event)));
       // Older queued records lack the newly typed components but retain the platform raw fields.
-      var stored = QqJson.map(codec.encode(event));
+      var legacyPayload = new LinkedHashMap<String, Object>();
+      legacyPayload.put("kind", "MessageEvent");
+      legacyPayload.put("data", event.data());
+      legacyPayload.put("message", event.message());
+      var stored = QqJson.map(QqJson.write(legacyPayload));
       var storedContent = QqJson.object(QqJson.object(stored.get("message")).get("content"));
       QqJson.object(storedContent.get("author")).remove("memberNickname");
       QqJson.object(storedContent.get("metadata")).remove("unionGroupOpenid");

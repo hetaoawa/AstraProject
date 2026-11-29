@@ -131,7 +131,7 @@ public final class JdbcOutboundStore implements OutboundStore {
                       + " WHERE chat_key=? AND expires_at>? AND next_seq<"
                       + limit
                       + filter
-                      + " ORDER BY expires_at DESC,reply_key LIMIT 1",
+                      + " ORDER BY expires_at DESC,reply_key DESC LIMIT 1",
                   (r, n) -> new Context(r.getString(1), r.getString(2), r.getInt(3), r.getLong(4)),
                   parameters.toArray());
           for (var row : candidates) {
@@ -459,12 +459,11 @@ public final class JdbcOutboundStore implements OutboundStore {
   }
 
   public void cleanup(long before) {
-    db.jdbc.update(
-        "DELETE FROM astra_reply_contexts WHERE expires_at<=?", System.currentTimeMillis());
-    db.jdbc.update(
-        "DELETE FROM astra_outbound WHERE created_at<? AND state<>'PENDING' AND state<>'STARTED'",
-        before);
-    db.jdbc.update(
-        "DELETE FROM astra_reply_sequences WHERE expires_at<?", System.currentTimeMillis());
+    long now = System.currentTimeMillis();
+    db.deleteInBatches("astra_reply_contexts", "reply_key", "expires_at<=?", now, null);
+    db.deleteInBatches(
+        "astra_outbound", "job_id", "created_at<? AND state<>'PENDING' AND state<>'STARTED'", before,
+        null);
+    db.deleteInBatches("astra_reply_sequences", "reply_key", "expires_at<?", now, null);
   }
 }

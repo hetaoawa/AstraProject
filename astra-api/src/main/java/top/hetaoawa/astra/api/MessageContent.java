@@ -69,6 +69,15 @@ public record MessageContent(
           raw != null && raw.get("union_group_openid") instanceof String value ? value : null,
           raw);
     }
+
+    /**
+     * @deprecated Duplicates {@link Message#raw()}. Use {@link Message#raw()} instead.
+     */
+    @Deprecated(since = "0.1.2", forRemoval = true)
+    @Override
+    public Map<String, Object> raw() {
+      return raw;
+    }
   }
 
   public record Embed(
@@ -164,6 +173,16 @@ public record MessageContent(
     public Parallel {
       msgNodes = List.copyOf(msgNodes);
     }
+
+    /**
+     * @deprecated Duplicates {@link Message#raw()} or {@code parallel_message} inside it. Use
+     *     {@link #msgNodes()} or {@link Message#raw()} instead.
+     */
+    @Deprecated(since = "0.1.2", forRemoval = true)
+    @Override
+    public Map<String, Object> raw() {
+      return raw;
+    }
   }
 
   public record Element(
@@ -209,6 +228,16 @@ public record MessageContent(
       elements = List.copyOf(elements);
     }
 
+    /**
+     * @deprecated Duplicates {@link MessageContent#elements()}. Use {@link
+     *     MessageContent#elements()} instead.
+     */
+    @Deprecated(since = "0.1.2", forRemoval = true)
+    @Override
+    public List<Element> elements() {
+      return elements;
+    }
+
     public String displayText() {
       String quoted =
           elements.stream()
@@ -227,6 +256,16 @@ public record MessageContent(
   public record Merged(List<Element> elements, FormattedBody formatted, String originalBody) {
     public Merged {
       elements = List.copyOf(elements);
+    }
+
+    /**
+     * @deprecated Duplicates {@link MessageContent#elements()}. Use {@link
+     *     MessageContent#elements()} instead.
+     */
+    @Deprecated(since = "0.1.2", forRemoval = true)
+    @Override
+    public List<Element> elements() {
+      return elements;
     }
 
     public String displayText() {

@@ -64,6 +64,15 @@ public final class OutboundQueue implements AutoCloseable {
       new ConcurrentHashMap<>();
   private final ConcurrentMap<String, Job> pending = new ConcurrentHashMap<>();
   private final Set<String> cancelled = ConcurrentHashMap.newKeySet();
+  private static final int OBSERVED_DEDUP_CAPACITY = 8192;
+  private final Map<String, Boolean> observedEvents =
+      Collections.synchronizedMap(
+          new LinkedHashMap<>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+              return size() > OBSERVED_DEDUP_CAPACITY;
+            }
+          });
 
   public interface Observer {
     default void before(Job job) {}
@@ -217,7 +226,10 @@ public final class OutboundQueue implements AutoCloseable {
     long occurredAt = message.data().occurredAt().toEpochMilli();
     long deadline = replyDeadline(message);
     if (scene == Scene.C2C) {
+      String dedupKey = "C2C|" + message.key() + "|" + deadline;
+      if (observedEvents.containsKey(dedupKey)) return;
       store.rememberReply(message.chat().key(), message.message().id(), deadline, 4);
+      observedEvents.put(dedupKey, Boolean.TRUE);
       return;
     }
     String type = message.data().platformType();
@@ -236,6 +248,20 @@ public final class OutboundQueue implements AutoCloseable {
             ? null
             : new OutboundStore.GroupSender(
                 nonblank(author.userOpenid()), nonblank(author.unionOpenid()));
+    String dedupKey =
+        "GROUP|"
+            + message.key()
+            + "|"
+            + type
+            + "|"
+            + occurredAt
+            + "|"
+            + deadline
+            + "|"
+            + adminHasRole
+            + "|"
+            + (sender == null ? "" : sender.userOpenid() + ":" + sender.unionOpenid());
+    if (observedEvents.containsKey(dedupKey)) return;
     store.observeGroupReply(
         message.chat().key(),
         message.message().id(),
@@ -245,6 +271,7 @@ public final class OutboundQueue implements AutoCloseable {
         admin,
         adminHasRole,
         sender);
+    observedEvents.put(dedupKey, Boolean.TRUE);
   }
 
   static long replyDeadline(MessageEvent message) {

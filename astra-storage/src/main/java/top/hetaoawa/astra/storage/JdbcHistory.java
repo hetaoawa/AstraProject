@@ -6,12 +6,30 @@ import top.hetaoawa.astra.api.*;
 import top.hetaoawa.astra.core.*;
 
 public final class JdbcHistory implements History, ObservationStore {
+  private static final long ORPHAN_INDEX_SWEEP_INTERVAL_MILLIS = Duration.ofHours(24).toMillis();
+
+  private record ExistingHistory(
+      String recordKey,
+      String messageIndex,
+      String processingState,
+      boolean recalled,
+      Long recalledAt,
+      boolean recallApi,
+      boolean recallNotice) {}
+
   private final JdbcDatabase db;
   private final boolean enabled;
+  private final EventCodec codec;
+  private volatile long lastOrphanIndexSweepMillis;
 
   public JdbcHistory(JdbcDatabase db, boolean enabled) {
+    this(db, enabled, null);
+  }
+
+  public JdbcHistory(JdbcDatabase db, boolean enabled, EventCodec codec) {
     this.db = db;
     this.enabled = enabled;
+    this.codec = codec;
   }
 
   public boolean enabled() {
@@ -22,13 +40,29 @@ public final class JdbcHistory implements History, ObservationStore {
     if (!enabled) throw new HistoryDisabledException();
   }
 
+  private String encodeMessage(ChatRef chat, String eventKey, Message message, boolean outgoing) {
+    String encoded = codec == null ? null : codec.encodeMessage(chat, eventKey, message, outgoing);
+    if (encoded == null) encoded = JsonSupport.write(message);
+    return JsonSupport.compressIfBeneficial(encoded);
+  }
+
+  private Message decodeMessage(ChatRef chat, String eventKey, String stored) {
+    String json = JsonSupport.decompressIfNeeded(stored);
+    if (codec != null) {
+      Message decoded = codec.decodeMessage(chat, eventKey, json);
+      if (decoded != null) return decoded;
+    }
+    return JsonSupport.read(json, Message.class);
+  }
+
   private MessageRecord record(java.sql.ResultSet r) throws java.sql.SQLException {
+    ChatRef chat = JsonSupport.read(r.getString("chat_json"), ChatRef.class);
+    String actorJson = r.getString("actor_json");
+    String eventKey = r.getString("event_key");
     return new MessageRecord(
-        JsonSupport.read(r.getString("chat_json"), ChatRef.class),
-        r.getString("actor_json") == null
-            ? null
-            : JsonSupport.read(r.getString("actor_json"), Identity.class),
-        JsonSupport.read(r.getString("message_json"), Message.class),
+        chat,
+        actorJson == null ? null : JsonSupport.read(actorJson, Identity.class),
+        decodeMessage(chat, eventKey, r.getString("message_json")),
         Instant.ofEpochMilli(r.getLong("occurred_at")),
         r.getInt("outgoing_flag") != 0,
         r.getInt("recalled_flag") != 0,
@@ -54,7 +88,7 @@ public final class JdbcHistory implements History, ObservationStore {
         .query(
             "SELECT h.* FROM astra_history h JOIN astra_message_indexes i ON"
                 + " h.record_key=i.record_key WHERE i.chat_key=? AND i.index_hash=? ORDER BY"
-                + " h.occurred_at DESC,h.record_key LIMIT 1",
+                + " h.occurred_at DESC,h.record_key DESC LIMIT 1",
             (r, n) -> record(r),
             chat.key(),
             Keys.join(index))
@@ -110,7 +144,7 @@ public final class JdbcHistory implements History, ObservationStore {
           .jdbc
           .query(
               "SELECT * FROM astra_history WHERE chat_key=? AND message_id=? ORDER BY occurred_at"
-                  + " DESC,record_key LIMIT 1",
+                  + " DESC,record_key DESC LIMIT 1",
               (r, n) -> record(r),
               chat.key(),
               id)
@@ -161,7 +195,7 @@ public final class JdbcHistory implements History, ObservationStore {
       sql += " AND outgoing_flag=?";
       args.add(q.direction() == Direction.OUTBOUND ? 1 : 0);
     }
-    sql += " ORDER BY occurred_at DESC,record_key LIMIT ? OFFSET ?";
+    sql += " ORDER BY occurred_at DESC,record_key DESC LIMIT ? OFFSET ?";
     args.add(q.limit() + 1);
     args.add(q.offset());
     var rows = db.jdbc.query(sql, (r, n) -> record(r), args.toArray());
@@ -180,92 +214,111 @@ public final class JdbcHistory implements History, ObservationStore {
   public void save(MessageEvent e, boolean outgoing) {
     if (!enabled) return;
     var m = e.message();
+    String encodedMessage = encodeMessage(e.chat(), e.key(), m, outgoing);
+    String chatJson = JsonSupport.write(e.chat());
+    String actorKey = e.actor() == null ? null : e.actor().key();
+    String actorJson = e.actor() == null ? null : JsonSupport.write(e.actor());
+    long occurredAt = e.data().occurredAt().toEpochMilli();
+    String state = outgoing ? "SENT" : "RECEIVED";
     db.transaction.executeWithoutResult(
         tx -> {
-          String key =
-              db
-                  .jdbc
-                  .query(
-                      "SELECT record_key FROM astra_history WHERE chat_key=? AND message_id=? ORDER"
-                          + " BY occurred_at DESC,record_key LIMIT 1",
-                      (r, n) -> r.getString(1),
-                      e.chat().key(),
-                      m.id())
-                  .stream()
-                  .findFirst()
-                  .orElse(Keys.join(e.chat().key(), m.id(), m.index()));
-          var recalls =
+          var matches =
               db.jdbc.query(
-                  "SELECT recalled_at FROM astra_history WHERE chat_key=? AND message_id=? AND"
-                      + " recalled_flag=1",
-                  (r, n) -> r.getLong(1),
+                  "SELECT record_key,message_index,processing_state,recalled_flag,recalled_at,"
+                      + "recall_api_flag,recall_notice_flag FROM astra_history WHERE chat_key=? AND"
+                      + " message_id=? ORDER BY occurred_at DESC,record_key DESC",
+                  (r, n) ->
+                      new ExistingHistory(
+                          r.getString(1),
+                          r.getString(2),
+                          r.getString(3),
+                          r.getInt(4) != 0,
+                          r.getObject(5) == null ? null : r.getLong(5),
+                          r.getInt(6) != 0,
+                          r.getInt(7) != 0),
                   e.chat().key(),
                   m.id());
-          Long recalled = recalls.isEmpty() ? null : recalls.getFirst();
-          var existing =
-              db.jdbc.query(
-                  "SELECT record_key FROM astra_history WHERE record_key=?",
-                  (r, n) -> r.getString(1),
-                  key);
-          if (existing.isEmpty())
+          boolean hasExisting = !matches.isEmpty();
+          String key =
+              hasExisting
+                  ? matches.getFirst().recordKey()
+                  : Keys.join(e.chat().key(), m.id(), m.index());
+          boolean anyRecalled = false;
+          Long recalledAt = null;
+          boolean recallApi = false;
+          boolean recallNotice = false;
+          List<String> placeholderKeys = null;
+          for (var row : matches) {
+            if (row.recalled()) {
+              anyRecalled = true;
+              if (recalledAt == null && row.recalledAt() != null) recalledAt = row.recalledAt();
+              recallApi |= row.recallApi();
+              recallNotice |= row.recallNotice();
+            }
+            if (!m.index().isBlank()
+                && row.messageIndex().isEmpty()
+                && "RECALL_PLACEHOLDER".equals(row.processingState())
+                && !row.recordKey().equals(key)) {
+              if (placeholderKeys == null) placeholderKeys = new ArrayList<>();
+              placeholderKeys.add(row.recordKey());
+            }
+          }
+          if (!hasExisting)
             db.jdbc.update(
                 "INSERT INTO"
-                    + " astra_history(record_key,event_key,bot_key,chat_key,chat_json,actor_key,actor_json,message_id,message_index,message_json,occurred_at,outgoing_flag,recalled_flag,recalled_at,processing_state)"
-                    + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    + " astra_history(record_key,event_key,bot_key,chat_key,chat_json,actor_key,"
+                    + "actor_json,message_id,message_index,message_json,occurred_at,outgoing_flag,"
+                    + "recalled_flag,recalled_at,recall_api_flag,recall_notice_flag,"
+                    + "processing_state)"
+                    + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 key,
                 e.key(),
                 e.bot().key(),
                 e.chat().key(),
-                JsonSupport.write(e.chat()),
-                e.actor() == null ? null : e.actor().key(),
-                e.actor() == null ? null : JsonSupport.write(e.actor()),
+                chatJson,
+                actorKey,
+                actorJson,
                 m.id(),
                 m.index(),
-                JsonSupport.write(m),
-                e.data().occurredAt().toEpochMilli(),
+                encodedMessage,
+                occurredAt,
                 outgoing ? 1 : 0,
-                recalled == null ? 0 : 1,
-                recalled,
-                outgoing ? "SENT" : "RECEIVED");
+                anyRecalled ? 1 : 0,
+                recalledAt,
+                recallApi ? 1 : 0,
+                recallNotice ? 1 : 0,
+                state);
           else
             db.jdbc.update(
                 "UPDATE astra_history SET"
-                    + " message_json=?,message_index=?,actor_key=?,actor_json=?,occurred_at=?,event_key=?,outgoing_flag=CASE"
-                    + " WHEN outgoing_flag=1 OR ?=1 THEN 1 ELSE 0 END,processing_state=CASE WHEN"
+                    + " message_json=?,message_index=?,actor_key=?,actor_json=?,occurred_at=?,"
+                    + "event_key=?,outgoing_flag=CASE WHEN outgoing_flag=1 OR ?=1 THEN 1 ELSE 0"
+                    + " END,recalled_flag=CASE WHEN recalled_flag=1 OR ?=1 THEN 1 ELSE 0"
+                    + " END,recalled_at=COALESCE(recalled_at,?),recall_api_flag=CASE WHEN"
+                    + " recall_api_flag=1 OR ?=1 THEN 1 ELSE 0 END,recall_notice_flag=CASE WHEN"
+                    + " recall_notice_flag=1 OR ?=1 THEN 1 ELSE 0 END,processing_state=CASE WHEN"
                     + " processing_state='RECALL_PLACEHOLDER' THEN ? ELSE processing_state END"
                     + " WHERE record_key=?",
-                JsonSupport.write(m),
+                encodedMessage,
                 m.index(),
-                e.actor() == null ? null : e.actor().key(),
-                e.actor() == null ? null : JsonSupport.write(e.actor()),
-                e.data().occurredAt().toEpochMilli(),
+                actorKey,
+                actorJson,
+                occurredAt,
                 e.key(),
                 outgoing ? 1 : 0,
-                outgoing ? "SENT" : "RECEIVED",
+                anyRecalled ? 1 : 0,
+                recalledAt,
+                recallApi ? 1 : 0,
+                recallNotice ? 1 : 0,
+                state,
                 key);
-          if (!m.index().isBlank())
-            db.jdbc.update(
-                "UPDATE astra_message_indexes SET record_key=? WHERE record_key IN(SELECT"
-                    + " record_key FROM astra_history WHERE chat_key=? AND message_id=? AND"
-                    + " message_index='' AND processing_state='RECALL_PLACEHOLDER')",
-                key,
-                e.chat().key(),
-                m.id());
+          if (placeholderKeys != null)
+            for (String placeholderKey : placeholderKeys)
+              db.jdbc.update(
+                  "UPDATE astra_message_indexes SET record_key=? WHERE record_key=?",
+                  key,
+                  placeholderKey);
           if (!m.index().isBlank()) index(e.chat(), m.index(), key, e.key());
-          var priorSources =
-              db.jdbc.query(
-                  "SELECT recall_api_flag,recall_notice_flag FROM astra_history WHERE chat_key=?"
-                      + " AND message_id=? AND recalled_flag=1",
-                  (r, n) -> new int[] {r.getInt(1), r.getInt(2)},
-                  e.chat().key(),
-                  m.id());
-          if (!priorSources.isEmpty())
-            db.jdbc.update(
-                "UPDATE astra_history SET recall_api_flag=?,recall_notice_flag=? WHERE"
-                    + " record_key=?",
-                priorSources.stream().anyMatch(a -> a[0] != 0) ? 1 : 0,
-                priorSources.stream().anyMatch(a -> a[1] != 0) ? 1 : 0,
-                key);
           // Existing placeholders are filled in place, keeping every observed index alias.
         });
   }
@@ -396,13 +449,40 @@ public final class JdbcHistory implements History, ObservationStore {
   }
 
   public void cleanup(Duration retention) {
-    if (enabled && !retention.isNegative() && !retention.isZero())
+    if (!enabled) return;
+    int deleted = 0;
+    if (!retention.isNegative() && !retention.isZero())
+      deleted =
+          db.deleteInBatches(
+              "astra_history", "record_key", "occurred_at<?",
+              Instant.now().minus(retention).toEpochMilli(), null);
+    long now = System.currentTimeMillis();
+    if (deleted > 0
+        || lastOrphanIndexSweepMillis == 0
+        || now - lastOrphanIndexSweepMillis >= ORPHAN_INDEX_SWEEP_INTERVAL_MILLIS) {
+      if (sweepOrphanIndexes()) lastOrphanIndexSweepMillis = now;
+    }
+  }
+
+  private boolean sweepOrphanIndexes() {
+    String after = null;
+    while (!Thread.currentThread().isInterrupted()) {
+      String page = "SELECT alias_key FROM astra_message_indexes"
+          + (after == null ? "" : " WHERE alias_key>?")
+          + " ORDER BY alias_key LIMIT " + JdbcDatabase.CLEANUP_BATCH_SIZE;
+      var keys =
+          after == null
+              ? db.jdbc.queryForList(page, String.class)
+              : db.jdbc.queryForList(page, String.class, after);
+      if (keys.isEmpty()) return true;
       db.jdbc.update(
-          "DELETE FROM astra_history WHERE occurred_at<?",
-          Instant.now().minus(retention).toEpochMilli());
-    if (enabled)
-      db.jdbc.update(
-          "DELETE FROM astra_message_indexes WHERE record_key NOT IN(SELECT record_key FROM"
-              + " astra_history)");
+          "DELETE FROM astra_message_indexes WHERE alias_key IN (" + JdbcDatabase.placeholders(keys.size())
+              + ") AND NOT EXISTS(SELECT 1 FROM astra_history h WHERE"
+              + " h.record_key=astra_message_indexes.record_key)",
+          keys.toArray());
+      if (keys.size() < JdbcDatabase.CLEANUP_BATCH_SIZE) return true;
+      after = keys.getLast();
+    }
+    return false;
   }
 }
