@@ -2,6 +2,7 @@ package top.hetaoawa.astra.api;
 
 import java.util.List;
 import java.util.Map;
+import java.util.StringJoiner;
 
 public record MessageContent(
     Integer messageType,
@@ -202,7 +203,28 @@ public record MessageContent(
 
     public String displayText() {
       if (formatted != null) return formatted.displayText();
-      if (elements.isEmpty()) return content;
+      String text = content == null ? "" : content;
+      if (text.isBlank() && (!attachments.isEmpty() || ark != null)) {
+        var summaries = new StringJoiner(" ");
+        for (Attachment attachment : attachments) {
+          String mime = attachment.contentType();
+          String type = mime == null ? "" : mime.split("/", 2)[0];
+          String label =
+              switch (type) {
+                case "image" -> "图片";
+                case "video" -> "视频";
+                case "audio", "voice" -> "语音";
+                default -> "附件";
+              };
+          summaries.add(summary(label, attachment.filename()));
+        }
+        if (ark != null) {
+          String title = ark.fields() == null ? null : ark.title();
+          summaries.add(summary("卡片", title == null || title.isBlank() ? ark.prompt() : title));
+        }
+        text = summaries.toString();
+      }
+      if (elements.isEmpty()) return text;
       String nested =
           elements.stream()
               .map(Element::displayText)
@@ -212,8 +234,8 @@ public record MessageContent(
                   .lines()
                   .map(line -> "> " + line)
                   .collect(java.util.stream.Collectors.joining("\n"))
-              + (content.isBlank() ? "" : "\n" + content)
-          : nested + (content.isBlank() ? "" : "\n" + content);
+              + (text.isBlank() ? "" : "\n" + text)
+          : nested + (text.isBlank() ? "" : "\n" + text);
     }
   }
 
@@ -269,11 +291,11 @@ public record MessageContent(
     }
 
     public String displayText() {
-      return formatted != null
-          ? formatted.displayText()
-          : elements.stream()
-              .map(Element::displayText)
-              .collect(java.util.stream.Collectors.joining("\n"));
+      if (formatted != null) return formatted.displayText();
+      if (elements.isEmpty()) return originalBody;
+      return elements.stream()
+          .map(Element::displayText)
+          .collect(java.util.stream.Collectors.joining("\n"));
     }
   }
 
@@ -292,6 +314,27 @@ public record MessageContent(
     }
   }
 
+  public record FormattedAttachment(
+      int ordinal,
+      String typeLabel,
+      String filename,
+      String dimensions,
+      String sizeText,
+      String url,
+      String raw) {
+    public String displayText() {
+      if (typeLabel == null) return "[附件]";
+      return switch (typeLabel) {
+        case "图片", "视频", "文件", "语音", "音频", "表情" -> summary(typeLabel, filename);
+        default -> "[附件]";
+      };
+    }
+  }
+
+  private static String summary(String label, String title) {
+    return "[" + label + (title == null || title.isBlank() ? "" : ": " + title) + "]";
+  }
+
   public record FormattedEntry(
       int ordinal,
       String content,
@@ -299,25 +342,45 @@ public record MessageContent(
       String messageTypeLabel,
       boolean mergedRecord,
       List<FormattedEntry> related,
+      List<FormattedAttachment> attachments,
       String original,
       boolean complete) {
     public FormattedEntry {
       related = List.copyOf(related);
+      attachments = attachments == null ? List.of() : List.copyOf(attachments);
+    }
+
+    public FormattedEntry(
+        int ordinal,
+        String content,
+        String senderName,
+        String messageTypeLabel,
+        boolean mergedRecord,
+        List<FormattedEntry> related,
+        String original,
+        boolean complete) {
+      this(
+          ordinal, content, senderName, messageTypeLabel, mergedRecord, related, List.of(), original,
+          complete);
     }
 
     public String displayText() {
-      String text = (senderName == null ? "" : senderName + ": ") + content;
-      if (related.isEmpty()) return text;
+      var body = new StringJoiner("\n");
+      if (content != null && !content.isBlank()) body.add(content);
+      for (FormattedAttachment attachment : attachments) body.add(attachment.displayText());
+      String sender = senderName == null || senderName.isBlank() ? "" : senderName + ":";
+      if (related.isEmpty()) {
+        String text = body.length() == 0 ? "[空消息]" : body.toString();
+        return sender.isEmpty() ? text : sender + " " + text;
+      }
       String nested =
           related.stream()
               .map(FormattedEntry::displayText)
-              .collect(java.util.stream.Collectors.joining("\n"));
-      return text
-          + "\n"
-          + nested
-              .lines()
+              .flatMap(String::lines)
               .map(line -> "    " + line)
               .collect(java.util.stream.Collectors.joining("\n"));
+      if (body.length() == 0) return sender.isEmpty() ? nested : sender + "\n" + nested;
+      return (sender.isEmpty() ? "" : sender + " ") + body + "\n" + nested;
     }
   }
 }

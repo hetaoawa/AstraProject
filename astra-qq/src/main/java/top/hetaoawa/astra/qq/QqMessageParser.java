@@ -7,6 +7,14 @@ import top.hetaoawa.astra.api.*;
 
 /** Parses documented platform structure; unknown text formats stay intact. */
 public final class QqMessageParser {
+  private static final Pattern HISTORY_HEADER = Pattern.compile("(?m)^=== 消息 ([0-9]+) ===\\r?$");
+  private static final Pattern HISTORY_TITLE = Pattern.compile("\\[[^\\[\\]\\v]*聊天记录\\]");
+  private static final Pattern RELATED_HEADER = Pattern.compile("--- 第([0-9]+)条 ---\\h*");
+  private static final Pattern ATTACHMENT_HEADER =
+      Pattern.compile("\\[附件([0-9]+)\\](?:\\h+(.*))?");
+  private static final Pattern ATTACHMENT_FIELD =
+      Pattern.compile("(?:^|(?<=\\h))(类型|文件名|尺寸|大小|URL)[:：]");
+
   private QqMessageParser() {}
 
   public static MessageContent parse(
@@ -139,7 +147,7 @@ public final class QqMessageParser {
   }
 
   public static MessageContent.FormattedBody formatted(String value) {
-    var matcher = Pattern.compile("(?m)^=== 消息 ([0-9]+) ===\\r?$").matcher(value);
+    var matcher = HISTORY_HEADER.matcher(value);
     var starts = new ArrayList<Integer>();
     var ends = new ArrayList<Integer>();
     var ordinals = new ArrayList<Integer>();
@@ -154,13 +162,11 @@ public final class QqMessageParser {
     }
     if (starts.isEmpty()) return null;
     String title = value.substring(0, starts.getFirst()).strip();
-    boolean complete = title.isEmpty() || title.equals("[群聊的聊天记录]");
+    boolean complete = title.isEmpty() || HISTORY_TITLE.matcher(title).matches();
     var entries = new ArrayList<MessageContent.FormattedEntry>();
     for (int i = 0; i < starts.size(); i++) {
       String original =
-          value
-              .substring(ends.get(i), i + 1 < starts.size() ? starts.get(i + 1) : value.length())
-              .stripTrailing();
+          value.substring(ends.get(i), i + 1 < starts.size() ? starts.get(i + 1) : value.length());
       var entry = entry(original, ordinals.get(i), 0, 0);
       complete &= ordinals.get(i) == i + 1 && entry.complete();
       entries.add(entry);
@@ -177,36 +183,40 @@ public final class QqMessageParser {
     var lines = original.split("\\r?\\n", -1);
     var content = new StringBuilder();
     String sender = null, type = null;
-    boolean reading = false, seenContent = false, complete = true;
+    boolean reading = false, seenContent = false, seenField = false, complete = true;
     var related = new ArrayList<MessageContent.FormattedEntry>();
+    var attachments = new ArrayList<MessageContent.FormattedAttachment>();
     for (int i = 0; i < lines.length; i++) {
       String line = lines[i];
-      if (line.startsWith(prefix + "[消息内容]")) {
+      if (!line.startsWith(prefix)) {
+        if (reading) content.append('\n').append(line);
+        else if (!line.isBlank()) complete = false;
+        continue;
+      }
+      String fieldLine = line.substring(indent);
+      if (fieldLine.startsWith("[消息内容]")) {
         if (seenContent) complete = false;
         seenContent = true;
         reading = true;
-        content.append(field(line.substring(indent + 6)));
-      } else if (line.startsWith(prefix + "[发送者]")) {
-        sender = field(line.substring(indent + 5));
+        content.append(field(fieldLine.substring(6)));
+      } else if (fieldLine.startsWith("[发送者]")) {
+        sender = field(fieldLine.substring(5));
         reading = false;
-      } else if (line.startsWith(prefix + "[消息类型]")) {
-        type = field(line.substring(indent + 6));
+      } else if (fieldLine.startsWith("[消息类型]")) {
+        type = field(fieldLine.substring(6));
         reading = false;
-      } else if (line.equals(prefix + "[关联消息]")) {
+      } else if (fieldLine.stripTrailing().equals("[关联消息]")) {
         reading = false;
         int start = i + 1;
         boolean any = false;
-        Pattern marker = Pattern.compile("^" + Pattern.quote(prefix) + "--- 第([0-9]+)条 ---\\s*$");
         while (start < lines.length) {
           if (lines[start].isBlank()) {
             start++;
             continue;
           }
-          var header = marker.matcher(lines[start]);
-          if (!header.matches()) {
-            complete = false;
-            break;
-          }
+          if (!lines[start].startsWith(prefix)) break;
+          var header = RELATED_HEADER.matcher(lines[start].substring(indent));
+          if (!header.matches()) break;
           int childOrdinal;
           try {
             childOrdinal = Integer.parseInt(header.group(1));
@@ -215,7 +225,7 @@ public final class QqMessageParser {
             break;
           }
           int end = start + 1;
-          while (end < lines.length && !marker.matcher(lines[end]).matches()) end++;
+          while (end < lines.length && !endsRelatedEntry(lines[end], prefix)) end++;
           var child =
               entry(
                   String.join("\n", Arrays.copyOfRange(lines, start + 1, end)),
@@ -228,10 +238,22 @@ public final class QqMessageParser {
           start = end;
         }
         complete &= any;
-        i = lines.length;
-      } else if (reading) {
-        content.append('\n').append(line.startsWith(prefix) ? line.substring(indent) : line);
-      } else if (!line.isBlank()) complete = false;
+        seenField |= any;
+        i = start - 1;
+        continue;
+      } else {
+        var header = ATTACHMENT_HEADER.matcher(fieldLine);
+        if (!header.matches()) {
+          if (reading) content.append('\n').append(fieldLine);
+          else if (!fieldLine.isBlank()) complete = false;
+          continue;
+        }
+        reading = false;
+        var attachment = formattedAttachment(header, line);
+        if (attachment == null) complete = false;
+        else attachments.add(attachment);
+      }
+      seenField = true;
     }
     String text = content.toString().stripTrailing();
     return new MessageContent.FormattedEntry(
@@ -239,10 +261,58 @@ public final class QqMessageParser {
         text,
         sender,
         type,
-        text.equals("[群聊的聊天记录]"),
+        HISTORY_TITLE.matcher(text).matches(),
         related,
-        original,
-        complete && seenContent);
+        attachments,
+        indent == 0 ? original.stripTrailing() : original,
+        complete && seenField);
+  }
+
+  private static boolean endsRelatedEntry(String line, String parentPrefix) {
+    if (!line.startsWith(parentPrefix)) return false;
+    String fieldLine = line.substring(parentPrefix.length());
+    if (fieldLine.startsWith("[消息内容]")
+        || fieldLine.startsWith("[发送者]")
+        || fieldLine.startsWith("[消息类型]")
+        || fieldLine.stripTrailing().equals("[关联消息]")
+        || RELATED_HEADER.matcher(fieldLine).matches()) return true;
+    var attachment = ATTACHMENT_HEADER.matcher(fieldLine);
+    return attachment.matches() && attachmentOrdinal(attachment) > 0;
+  }
+
+  private static int attachmentOrdinal(Matcher header) {
+    try {
+      return Integer.parseInt(header.group(1));
+    } catch (NumberFormatException e) {
+      return 0;
+    }
+  }
+
+  private static MessageContent.FormattedAttachment formattedAttachment(Matcher header, String raw) {
+    int ordinal = attachmentOrdinal(header);
+    if (ordinal == 0) return null;
+    String metadata = Objects.requireNonNullElse(header.group(2), "");
+    var matcher = ATTACHMENT_FIELD.matcher(metadata);
+    var fields = new HashMap<String, String>();
+    String field = null;
+    int start = 0;
+    while (matcher.find()) {
+      if (field == null && !metadata.substring(0, matcher.start()).isBlank()) return null;
+      if (field != null)
+        fields.putIfAbsent(field, metadata.substring(start, matcher.start()).strip());
+      field = matcher.group(1);
+      start = matcher.end();
+    }
+    if (field != null) fields.putIfAbsent(field, metadata.substring(start).strip());
+    else if (!metadata.isBlank()) return null;
+    return new MessageContent.FormattedAttachment(
+        ordinal,
+        fields.get("类型"),
+        fields.get("文件名"),
+        fields.get("尺寸"),
+        fields.get("大小"),
+        fields.get("URL"),
+        raw);
   }
 
   private static String field(String value) {
