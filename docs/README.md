@@ -28,7 +28,5 @@
 | 文档 | 内容 |
 | --- | --- |
 | [架构与执行规则](architecture.md) | 事件流程、队列恢复、执行状态、数据隔离、升级和清理 |
-| [QQ 协议接口覆盖](protocol-coverage.md) | 99 个操作 ID、官方文档链接和本地验证范围 |
-| [验收记录](validation.md) | 构建、数据库、插件、协议和限速的历次验证结果与日期 |
 
 配置的完整示例在 [application.example.yml](../config/application.example.yml)。。

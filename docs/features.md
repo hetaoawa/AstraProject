@@ -65,6 +65,6 @@ context.messaging().send(event.chat(), MessagePayload.text("处理完成"));
 
 ## 文档维护
 
-增加、删除能力或修改用法、默认值、额度和失败处理时，同步更新本页对应条目，并更新链接所指向的详细文档。接口操作变化需更新 [协议覆盖](protocol-coverage.md) 和 [限额清单](rate-limits.md)；验证结果、日期和未验证范围记录在 [验收记录](validation.md)。
+增加、删除能力或修改用法、默认值、额度和失败处理时，同步更新本页对应条目和相关详细文档。接口操作变化时，同步更新[接口限速与配额](rate-limits.md)中的逐接口规则清单。
 
 本页不承诺平台权限已经开放。数据库升级与清理见 [架构与执行规则](architecture.md#数据库升级与清理)，配置默认值以 [配置示例](../config/application.example.yml) 和当前源码为准。

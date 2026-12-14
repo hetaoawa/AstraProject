@@ -60,7 +60,7 @@ context.messaging().replyPrivately(groupEvent, userOpenid, MessagePayload.text("
 
 这些格式可用于引用合并记录和多层引用。遇到未知格式时，`complete` 为 `false`，展示完整原文。框架不会根据显示名称推断用户身份。
 
-单条引用、TMP 引用合并记录和直接合并记录的样本已用于此前验证。原始换行与格式标记保存在 `original`、`raw` 等字段中，检查范围见 [验收记录](validation.md#消息事件与扩展验证)。
+单条引用、TMP 引用合并记录和直接合并记录的原始换行与格式标记保存在 `original`、`raw` 等字段中。
 
 ## 消息索引
 
@@ -143,4 +143,4 @@ context.messaging().send(chat, card);
 
 `RequestPayload.toMap()` 将非空字段编码为平台要求的 snake_case，时间与操作枚举也采用平台格式。需要扩展字段时，可以通过 `call`、`raw` 传入 Map。`PlatformException` 保留平台错误码、`traceId` 和结果是否明确的信息。
 
-完整操作目录见 [QQ 协议接口覆盖](protocol-coverage.md)，发送频率和消息额度见 [接口限速与配额](rate-limits.md)。
+各接口的操作 ID、发送频率和消息额度见[接口限速与配额](rate-limits.md)。

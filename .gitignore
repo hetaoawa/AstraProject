@@ -18,3 +18,5 @@
 /config/application.yml
 .idea/
 *.iml
+/docs/protocol-coverage.md
+/docs/validation.md

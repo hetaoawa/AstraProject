@@ -71,7 +71,6 @@ java -jar release/astra-runtime-0.1.2.jar
 | 查看可用功能、使用入口和限制 | [功能使用与限制](docs/features.md) |
 | 查看接口频率、消息额度和等待规则 | [接口限速与配额](docs/rate-limits.md) |
 | 了解队列恢复、数据隔离和执行状态 | [架构与执行规则](docs/architecture.md) |
-| 查看 QQ 接口清单和已有验证范围 | [协议覆盖](docs/protocol-coverage.md)、[验收记录](docs/validation.md) |
 | 创建独立插件工程 | [插件模板](templates/plugin/README.md) |
 | 初始化插件仓库、调试、构建发行包和发布 API | [开发与发布](docs/development.md) |
 | 查看发布文件 | [发布目录](release/README.md) |
