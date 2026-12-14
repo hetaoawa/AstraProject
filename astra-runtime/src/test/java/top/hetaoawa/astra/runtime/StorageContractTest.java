@@ -140,11 +140,18 @@ class StorageContractTest {
         assertFalse(history.find(target, e.message().id(), "").orElseThrow().recalled());
       }
       var old = message(a, chat, ia, "old" + suffix, time.minus(Duration.ofDays(40)));
-      history.observe(old);
+      String alias = "expired-" + suffix;
+      history.observe(
+          new MessageEvent(
+              old.data(), new Message(old.message().id(), alias, "old", List.of(), false, Map.of())));
+      String countAlias = "SELECT COUNT(*) FROM astra_message_indexes WHERE alias_key=?";
+      String aliasKey = Keys.join(chat.key(), alias);
+      assertEquals(1, db.jdbc.queryForObject(countAlias, Integer.class, aliasKey));
       history.cleanup(Duration.ZERO);
-      assertTrue(history.find(chat, old.message().id(), "").isPresent());
+      assertTrue(history.find(chat, old.message().id(), null).isPresent());
       history.cleanup(Duration.ofDays(30));
-      assertTrue(history.find(chat, old.message().id(), "").isEmpty());
+      assertEquals(0, db.jdbc.queryForObject(countAlias, Integer.class, aliasKey));
+      assertTrue(history.find(chat, old.message().id(), null).isEmpty());
       var ledger = new JdbcLedger(db);
       var e = message(a, chat, ia, "ledger" + suffix, time);
       List<ProcessingStore.Plan> plan =

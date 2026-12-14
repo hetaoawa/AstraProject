@@ -3,12 +3,13 @@ package top.hetaoawa.astra.storage;
 import java.time.*;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import org.springframework.transaction.TransactionStatus;
 import top.hetaoawa.astra.api.*;
 import top.hetaoawa.astra.core.*;
 
 public final class JdbcHistory implements History, ObservationStore {
-  private static final long ORPHAN_INDEX_SWEEP_INTERVAL_MILLIS = Duration.ofHours(24).toMillis();
+  private static final long ORPHAN_INDEX_SWEEP_INTERVAL_NANOS = Duration.ofDays(1).toNanos();
 
   private record ExistingHistory(
       String recordKey,
@@ -23,13 +24,21 @@ public final class JdbcHistory implements History, ObservationStore {
   private final boolean enabled;
   private final EventCodec codec;
   private final Object[] messageLocks = new Object[64];
-  private volatile long lastOrphanIndexSweepMillis;
+  private final LongSupplier nanoTime;
+  private long lastOrphanIndexSweepNanos;
 
   public JdbcHistory(JdbcDatabase db, boolean enabled) {
     this(db, enabled, null);
   }
 
   public JdbcHistory(JdbcDatabase db, boolean enabled, EventCodec codec) {
+    this(db, enabled, codec, System::nanoTime);
+  }
+
+  JdbcHistory(JdbcDatabase db, boolean enabled, EventCodec codec, LongSupplier nanoTime) {
+    this.nanoTime = nanoTime;
+    // Allow a full interval after startup before the first maintenance scan.
+    this.lastOrphanIndexSweepNanos = nanoTime.getAsLong();
     this.db = db;
     this.enabled = enabled;
     this.codec = codec;
@@ -482,18 +491,16 @@ public final class JdbcHistory implements History, ObservationStore {
 
   public void cleanup(Duration retention) {
     if (!enabled) return;
-    int deleted = 0;
     if (!retention.isNegative() && !retention.isZero())
-      deleted =
-          db.deleteInBatches(
-              "astra_history", "record_key", "occurred_at<?",
-              Instant.now().minus(retention).toEpochMilli(), null);
-    long now = System.currentTimeMillis();
-    if (deleted > 0
-        || lastOrphanIndexSweepMillis == 0
-        || now - lastOrphanIndexSweepMillis >= ORPHAN_INDEX_SWEEP_INTERVAL_MILLIS) {
-      if (sweepOrphanIndexes()) lastOrphanIndexSweepMillis = now;
-    }
+      db.deleteInBatches(
+          "astra_history", "record_key", "occurred_at<?",
+          Instant.now().minus(retention).toEpochMilli(), "astra_message_indexes");
+    sweepOrphanIndexesIfDue();
+  }
+
+  private synchronized void sweepOrphanIndexesIfDue() {
+    if (nanoTime.getAsLong() - lastOrphanIndexSweepNanos < ORPHAN_INDEX_SWEEP_INTERVAL_NANOS) return;
+    if (sweepOrphanIndexes()) lastOrphanIndexSweepNanos = nanoTime.getAsLong();
   }
 
   private boolean sweepOrphanIndexes() {
