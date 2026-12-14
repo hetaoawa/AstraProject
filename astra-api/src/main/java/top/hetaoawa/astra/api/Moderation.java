@@ -3,12 +3,27 @@ package top.hetaoawa.astra.api;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Function;
 
 public final class Moderation {
   private final PlatformApi api;
+  private final BotId bot;
+  private final Function<String, Optional<GroupMuteSnapshot>> muteCache;
 
   public Moderation(PlatformApi api) {
+    this(api, null);
+  }
+
+  public Moderation(PlatformApi api, BotId bot) {
+    this(api, bot, group -> Optional.empty());
+  }
+
+  /** Binds moderation to a bot and the runtime's group mute cache. */
+  public Moderation(
+      PlatformApi api, BotId bot, Function<String, Optional<GroupMuteSnapshot>> muteCache) {
     this.api = api;
+    this.bot = bot;
+    this.muteCache = muteCache;
   }
 
   public enum MuteOperation implements RequestPayload.WireValue {
@@ -215,6 +230,96 @@ public final class Moderation {
         "v2_groups_group_openid_approval_join_request_member_openid.post",
         Map.of("group_openid", id(group), "member_openid", id(member)),
         request);
+  }
+
+  public CompletionStage<ApiResponse> approveJoin(GroupJoinRequest request, Approval approval) {
+    return approveJoin(request, new JoinApproval(approval, null, null, null));
+  }
+
+  public CompletionStage<ApiResponse> approveJoin(GroupJoinRequest request, JoinApproval approval) {
+    BotId source = request.sourceBot();
+    if (bot != null && source != null && !bot.equals(source))
+      throw new IllegalArgumentException("Join request belongs to a different bot");
+    String requestId = request.joinRequestId();
+    if (requestId == null || requestId.isBlank()) requestId = approval.joinRequestId();
+    if (requestId != null && requestId.isBlank()) requestId = null;
+    return approveJoin(
+        request.groupOpenid(),
+        request.memberOpenid(),
+        new JoinApproval(
+            approval.op(), requestId, approval.rejectReason(), approval.addToMemberBlacklist()));
+  }
+
+  public CompletionStage<GroupJoinRequestPage> listJoinRequests(String group) {
+    return listJoinRequests(group, null, 20);
+  }
+
+  public CompletionStage<GroupJoinRequestPage> listJoinRequests(String group, String cursor) {
+    return listJoinRequests(group, cursor, 20);
+  }
+
+  public CompletionStage<GroupJoinRequestPage> listJoinRequests(
+      String group, String cursor, int limit) {
+    if (limit < 1 || limit > 50) throw new IllegalArgumentException("limit must be 1..50");
+    Map<String, Object> query =
+        cursor == null || cursor.isBlank()
+            ? Map.of("limit", limit)
+            : Map.of("cursor", cursor, "limit", limit);
+    return api.call(
+            "v2_groups_group_openid_join_request_list.get",
+            Map.of("group_openid", id(group)),
+            query,
+            Map.of())
+        .thenApply(
+            r -> {
+              var data = r.data() == null ? Map.<String, Object>of() : r.data();
+              return new GroupJoinRequestPage(
+                  GroupJoinRequest.objects(data.get("list")).stream()
+                      .map(row -> GroupJoinRequest.from(bot, group, row))
+                      .toList(),
+                  GroupJoinRequest.field(data, "next_cursor"));
+            });
+  }
+
+  public CompletionStage<GroupAnnouncementPage> listAnnouncements(String group) {
+    return listAnnouncements(group, "", 10);
+  }
+
+  public CompletionStage<GroupAnnouncementPage> listAnnouncements(String group, String cursor) {
+    return listAnnouncements(group, cursor, 10);
+  }
+
+  public CompletionStage<GroupAnnouncementPage> listAnnouncements(
+      String group, String cursor, int limit) {
+    if (limit < 1 || limit > 50) throw new IllegalArgumentException("limit must be 1..50");
+    var query = new LinkedHashMap<String, Object>();
+    query.put("cursor", cursor == null || cursor.isBlank() ? "" : cursor);
+    query.put("limit", limit);
+    return api.call("v2_groups_group_openid_announces.get",
+            Map.of("group_openid", id(group)), query, Map.of())
+        .thenApply(r -> {
+          var data = r.data() == null ? Map.<String, Object>of() : r.data();
+          return new GroupAnnouncementPage(
+              GroupJoinRequest.objects(data.get("announces")).stream()
+                  .map(GroupAnnouncement::from).toList(),
+              GroupJoinRequest.field(data, "next_cursor"));
+        });
+  }
+
+  public CompletionStage<GroupMuteSnapshot> muteSettings(String group) {
+    return api.call(
+            GroupMuteSnapshot.OPERATION, Map.of("group_openid", id(group)), Map.of(), Map.of())
+        .thenApply(r -> GroupMuteSnapshot.from(group, r.data(), Instant.now()));
+  }
+
+  /** Latest mute settings observed by the runtime for this bot and group. */
+  public Optional<GroupMuteSnapshot> cachedMuteSettings(String group) {
+    return muteCache.apply(id(group));
+  }
+
+  public CompletionStage<BotGroupState> botState(String group) {
+    return api.call(BotGroupState.OPERATION, Map.of("group_openid", id(group)), Map.of(), Map.of())
+        .thenApply(r -> BotGroupState.from(group, r.data(), Instant.now()));
   }
 
   public CompletionStage<ApiResponse> muteGuildMember(

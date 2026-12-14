@@ -84,6 +84,85 @@ class DispatchAcceptanceTest {
   }
 
   @Test
+  void upgradeRedeliveryResumesTheLegacyPendingHandlerPlan() throws Exception {
+    try (var db = new JdbcDatabase("sqlite", "jdbc:sqlite:" + temp.resolve("legacy.db"), "", "");
+        var sessions = new SessionManager()) {
+      var ledger = new JdbcLedger(db);
+      var codec = new QqEventCodec();
+      var registry = new HandlerRegistry();
+      var plugin = new Plugin();
+      registry.register(registry.scan("p", plugin));
+      var current =
+          codec.normalize(
+              bot,
+              Map.of(
+                  "t",
+                  "GROUP_AT_MESSAGE_CREATE",
+                  "d",
+                  Map.of(
+                      "group_openid",
+                      chat.id(),
+                      "id",
+                      "legacy",
+                      "msg_seq",
+                      7,
+                      "content",
+                      "/p once")));
+      String oldKey = Keys.join("message", chat.key(), "legacy", "7");
+      assertNotEquals(oldKey, current.key());
+      var old =
+          new RawEvent(
+              new EventData(
+                  oldKey,
+                  current.data().platformType(),
+                  "",
+                  chat,
+                  null,
+                  Instant.now(),
+                  current.data().raw()));
+      var plans =
+          registry.matching(current).stream()
+              .map(h -> new ProcessingStore.Plan(h.pluginId(), h.id()))
+              .toList();
+      assertEquals(2, plans.size());
+      ledger.prepare(old, plans);
+      assertTrue(ledger.start(oldKey, plans.getFirst().handlerId()));
+      ledger.finishHandler(oldKey, plans.getFirst().handlerId(), "SUCCESS", "");
+
+      var observed = new CopyOnWriteArrayList<String>();
+      var done = new CountDownLatch(1);
+      var dispatcher =
+          new Dispatcher(
+              registry,
+              ledger,
+              event -> {
+                if (event.data().platformType().equals("GROUP_AT_MESSAGE_CREATE"))
+                  observed.add(event.key());
+                else done.countDown();
+              },
+              sessions,
+              (owner, b) -> context(owner, b, sessions, null));
+      var policies = List.of(new BotPolicy(bot, 1, 4, "", false));
+      try (var pump = new EventPump(new MemoryEventQueue(policies), codec, dispatcher, policies)) {
+        assertTrue(pump.accept(current));
+        assertTrue(pump.accept(current));
+        assertTrue(
+            pump.accept(
+                new RawEvent(
+                    new EventData(
+                        "sentinel", "sentinel", "", chat, null, Instant.now(), Map.of()))));
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+      }
+      assertEquals(List.of(oldKey), observed);
+      assertEquals(List.of("next"), plugin.called);
+      assertEquals(0, plugin.errors.get());
+      assertTrue(ledger.completed(oldKey));
+      assertFalse(ledger.pending(current.key()));
+      assertFalse(ledger.completed(current.key()));
+    }
+  }
+
+  @Test
   void waitingSessionReleasesChatLaneAndConsumesReplyExclusively() throws Exception {
     try (var db = new JdbcDatabase("sqlite", "jdbc:sqlite:" + temp.resolve("sessions.db"), "", "");
         var sessions = new SessionManager()) {

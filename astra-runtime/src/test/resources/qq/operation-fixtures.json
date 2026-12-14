@@ -319,6 +319,20 @@
         "reference":  "https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_batch_remove_members.post.html"
     },
     {
+        "operation":  "v2_groups_group_openid_announces.get",
+        "method":  "GET",
+        "path":  "/v2/groups/{group_openid}/announces",
+        "request":  {
+
+                    },
+        "response":  {
+                         "announces": [{"type":"instruction","content":"Welcome","read_count":0,"pinned":false}],
+                         "next_cursor": ""
+                     },
+        "requestSampleFound":  false,
+        "reference":  "https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_announces.get.html"
+    },
+    {
         "operation":  "v2_groups_group_openid_bot_state.get",
         "method":  "GET",
         "path":  "/v2/groups/{group_openid}/bot_state",
@@ -326,7 +340,8 @@
 
                     },
         "response":  {
-
+                         "member_openid": "bot",
+                         "admin_permissions": [{"permission":"remove_member","group_authorized":true}]
                      },
         "requestSampleFound":  false,
         "reference":  "https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html"
@@ -358,6 +373,8 @@
         "response":  {
                          "group_openid":  "3E5D8A1F7B2C9E4D6A0F1B3C5D7E9F2A",
                          "group_name":  "读书分享会",
+                         "owner_openid": "owner",
+                         "owner_union_openid": "owner-union",
                          "group_finger_memo":  "每周共读一本好书",
                          "group_class_text":  "文化",
                          "group_tags":  [

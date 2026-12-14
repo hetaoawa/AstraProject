@@ -112,6 +112,48 @@ class PlatformNovemberUpdateTest {
   }
 
   @Test
+  void groupReadLimitsUseIndependentSecondAndMinuteWindows() throws Exception {
+    var tick = new AtomicLong(Instant.parse("2026-11-17T00:00:00Z").toEpochMilli());
+    var clock =
+        new Clock() {
+          public ZoneId getZone() {
+            return ZoneOffset.UTC;
+          }
+
+          public Clock withZone(ZoneId zone) {
+            return this;
+          }
+
+          public Instant instant() {
+            return Instant.ofEpochMilli(tick.get());
+          }
+        };
+    try (var db = database("group-rate");
+        var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var limits = new OutboundLimits(bot, new RouteCatalog(), OutboundLimits.Policy.defaults(),
+          new JdbcQuotaStore(db), clock);
+      for (String endpoint : List.of("info", "announces", "bot_state")) {
+        for (int i = 0; i < 30; i++)
+          try (var permit = limits.acquire("GET", "/v2/groups/g" + i + "/" + endpoint,
+              Map.of(), false, () -> {})) {}
+        var next = workers.submit(() -> {
+          try (var permit = limits.acquire("GET", "/v2/groups/another/" + endpoint,
+              Map.of(), false, () -> {})) {
+            return true;
+          }
+        });
+        assertThrows(TimeoutException.class, () -> next.get(100, TimeUnit.MILLISECONDS));
+        tick.addAndGet(1000);
+        if (endpoint.equals("bot_state")) {
+          assertThrows(TimeoutException.class, () -> next.get(100, TimeUnit.MILLISECONDS));
+          tick.addAndGet(59000);
+        }
+        assertTrue(next.get(3, TimeUnit.SECONDS));
+      }
+    }
+  }
+
+  @Test
   void userLookupUsesItsTenPerSecondWindowAndManagementCallsRemainIndependent() throws Exception {
     var tick = new AtomicLong(Instant.parse("2026-11-17T00:00:00Z").toEpochMilli());
     var clock =

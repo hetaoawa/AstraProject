@@ -4,6 +4,8 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Supplier;
 import top.hetaoawa.astra.api.*;
 import top.hetaoawa.astra.qq.*;
 import top.hetaoawa.astra.storage.*;
@@ -11,13 +13,240 @@ import top.hetaoawa.astra.storage.*;
 final class ApiObservations implements OutboundQueue.Observer {
   private final JdbcDirectory directory;
   private final JdbcHistory history;
+  private final ConcurrentMap<BotId, BotSelfIdentity> identities = new ConcurrentHashMap<>();
+  private static final int GROUP_CACHE_CAPACITY = 4096;
+  private final SequencedMap<Identity, GroupSnapshots> groups =
+      new LinkedHashMap<>(128, 0.75f, true);
+  private final Map<String, SnapshotRead> snapshotReads = new HashMap<>();
+
+  // Membership changes detach the entire slot. Setting changes detach only its state.
+  private static final class GroupSnapshots {
+    StateGeneration generation = new StateGeneration();
+    String knownBotMemberOpenid;
+    GroupMuteSnapshot mute;
+  }
+
+  private static final class StateGeneration {
+    BotGroupState state;
+    final Map<String, Set<String>> pendingRoles = new HashMap<>();
+  }
+
+  private record SnapshotRead(GroupSnapshots slot, StateGeneration generation) {}
+
+  private final ConcurrentMap<BotId, CompletableFuture<BotSelfIdentity>> identityRequests =
+      new ConcurrentHashMap<>();
+  private final ConcurrentMap<StateGeneration, CompletableFuture<BotGroupState>> groupRequests =
+      new ConcurrentHashMap<>();
 
   ApiObservations(JdbcDirectory directory, JdbcHistory history) {
     this.directory = directory;
     this.history = history;
   }
 
+  Optional<GroupMuteSnapshot> cachedMuteSettings(BotId bot, String groupOpenid) {
+    synchronized (groups) {
+      var snapshots = groups.get(group(bot, groupOpenid));
+      return Optional.ofNullable(snapshots == null ? null : snapshots.mute);
+    }
+  }
+
+  BotSelf botSelf(BotId bot, PlatformApi api) {
+    return botSelf(bot, api, () -> {});
+  }
+
+  BotSelf botSelf(BotId bot, PlatformApi api, Runnable active) {
+    var moderation = api.moderation();
+    return new BotSelf() {
+      public BotSelfIdentity cached() {
+        active.run();
+        return snapshot(identities.getOrDefault(bot, emptyIdentity(bot)));
+      }
+
+      private BotSelfIdentity snapshot(BotSelfIdentity identity) {
+        var states = new HashMap<String, BotGroupState>();
+        synchronized (groups) {
+          groups.forEach(
+              (key, snapshots) -> {
+                if (key.bot().equals(bot) && snapshots.generation.state != null)
+                  states.put(key.value(), snapshots.generation.state);
+              });
+        }
+        return new BotSelfIdentity(bot, identity.ready(), identity.api(), states);
+      }
+
+      public CompletionStage<BotSelfIdentity> identity() {
+        active.run();
+        return loadIfMissing(identityRequests, bot, this::cachedIdentity, this::refresh);
+      }
+
+      private BotSelfIdentity cachedIdentity() {
+        var current = identities.getOrDefault(bot, emptyIdentity(bot));
+        String id = current.userId();
+        return id == null || id.isBlank() ? null : snapshot(current);
+      }
+
+      public CompletionStage<BotSelfIdentity> refresh() {
+        active.run();
+        return api.call("users_me.get", Map.of(), Map.of(), Map.of()).thenApply(r -> cached());
+      }
+
+      public CompletionStage<BotGroupState> groupState(String group) {
+        active.run();
+        if (group == null || group.isBlank()) return refreshGroupState(group);
+        var key = group(bot, group);
+        StateGeneration generation;
+        synchronized (groups) {
+          generation = snapshots(key).generation;
+        }
+        return loadIfMissing(
+            groupRequests,
+            generation,
+            () -> {
+              synchronized (groups) {
+                var slot = groups.get(key);
+                return slot != null && slot.generation == generation ? generation.state : null;
+              }
+            },
+            () -> refreshGroupState(group));
+      }
+
+      public CompletionStage<BotGroupState> refreshGroupState(String group) {
+        active.run();
+        return moderation.botState(group);
+      }
+    };
+  }
+
+  private static <K, T> CompletionStage<T> loadIfMissing(
+      ConcurrentMap<K, CompletableFuture<T>> pending,
+      K key,
+      Supplier<T> cached,
+      Supplier<CompletionStage<T>> request) {
+    T value = cached.get();
+    if (value != null) return CompletableFuture.completedFuture(value);
+    var result = new CompletableFuture<T>();
+    var existing = pending.putIfAbsent(key, result);
+    if (existing != null) return existing.minimalCompletionStage();
+
+    try {
+      // A request may have finished between the first cache read and the reservation.
+      T latest = cached.get();
+      var loading = latest == null ? request.get() : CompletableFuture.completedFuture(latest);
+      loading.whenComplete(
+          (loaded, failure) -> {
+            pending.remove(key, result);
+            if (failure == null) result.complete(loaded);
+            else result.completeExceptionally(failure);
+          });
+    } catch (RuntimeException failure) {
+      pending.remove(key, result);
+      result.completeExceptionally(failure);
+    }
+    return result.minimalCompletionStage();
+  }
+
+  void observe(Event event) {
+    observeReady(event);
+    String type = event.data().platformType();
+    if (event.chat().scene() != Scene.GROUP) return;
+    var key = group(event.bot(), event.chat().id());
+    synchronized (groups) {
+      switch (type) {
+        case "GROUP_DEL_ROBOT", "GROUP_ADD_ROBOT" -> groups.remove(key);
+        case "GROUP_BOT_PROACTIVE_MSG_CHANGE", "GROUP_BOT_RECV_SCOPE_CHANGE",
+            "GROUP_BOT_PERMISSION_CHANGE" -> {
+          var slot = snapshots(key);
+          if (event.data().raw().get("bot_openid") instanceof String id && !id.isBlank())
+            slot.knownBotMemberOpenid = id;
+          slot.generation = new StateGeneration();
+        }
+        case "GROUP_MEMBER_ROLE_CHANGE" -> {
+          var slot = groups.get(key);
+          if (slot == null || !(event.data().raw().get("member_openid") instanceof String id)
+              || id.isBlank()) return;
+          if (id.equals(slot.knownBotMemberOpenid)
+              || (slot.knownBotMemberOpenid == null && slot.generation.state != null))
+            slot.generation = new StateGeneration();
+          else if (slot.knownBotMemberOpenid == null)
+            slot.generation.pendingRoles.values().forEach(targets -> targets.add(id));
+        }
+      }
+    }
+  }
+
+  void observeReady(Event event) {
+    if (event instanceof MetaEvent meta
+        && event.data().platformType().equals("READY")
+        && meta.details() != null)
+      observeUser(
+          event.bot(),
+          meta.details().user(),
+          event.data().occurredAt(),
+          BotSelfIdentity.Source.READY);
+  }
+
+  private static BotSelfIdentity emptyIdentity(BotId bot) {
+    return new BotSelfIdentity(bot, null, null, Map.of());
+  }
+
+  private void observeUser(
+      BotId bot, PlatformMember user, Instant now, BotSelfIdentity.Source source) {
+    if (user == null || user.id() == null || user.id().isBlank()) return;
+    var profile = new BotSelfIdentity.UserProfile(user, now, source);
+    identities.compute(
+        bot,
+        (ignored, current) -> {
+          var old = current == null ? emptyIdentity(bot) : current;
+          if (source == BotSelfIdentity.Source.READY) {
+            if (old.ready() != null && !now.isAfter(old.ready().observedAt())) return old;
+            return new BotSelfIdentity(bot, profile, old.api(), Map.of());
+          }
+          return new BotSelfIdentity(bot, old.ready(), profile, Map.of());
+        });
+  }
+
+  private static Identity group(BotId bot, String id) {
+    return new Identity(bot, EntityType.GROUP, "group_openid", id);
+  }
+
+  private static boolean groupPath(String[] path) {
+    return path.length >= 4
+        && path[0].isEmpty()
+        && path[1].equals("v2")
+        && path[2].equals("groups")
+        && !path[3].isBlank();
+  }
+
+  private GroupSnapshots snapshots(Identity group) {
+    var entry = groups.computeIfAbsent(group, ignored -> new GroupSnapshots());
+    if (groups.size() > GROUP_CACHE_CAPACITY) groups.pollFirstEntry();
+    return entry;
+  }
+
+  private void trackSnapshot(OutboundQueue.Job job) {
+    if (!job.method().equals("GET")) return;
+    String[] path = job.path().split("/", -1);
+    if (path.length == 5
+        && groupPath(path)
+        && (path[4].equals("restrict_chat_setting") || path[4].equals("bot_state"))) {
+      var key = group(job.bot(), URLDecoder.decode(path[3], StandardCharsets.UTF_8));
+      synchronized (groups) {
+        snapshotReads.computeIfAbsent(job.id(), ignored -> {
+          var slot = snapshots(key);
+          if (path[4].equals("bot_state"))
+            slot.generation.pendingRoles.put(job.id(), new HashSet<>());
+          return new SnapshotRead(slot, slot.generation);
+        });
+      }
+    }
+  }
+
+  public void starting(OutboundQueue.Job job) {
+    trackSnapshot(job);
+  }
+
   public void before(OutboundQueue.Job job) {
+    trackSnapshot(job);
     if (!history.enabled()) return;
     var event = outgoing(job, "outbound:" + job.id());
     if (event != null) {
@@ -28,24 +257,47 @@ final class ApiObservations implements OutboundQueue.Observer {
 
   public void after(OutboundQueue.Job job, ApiResponse response, Throwable error) {
     if (error != null) {
-      // DirectQqApi preserves err_code in preference to the outer code (11255).
-      if (error instanceof PlatformException platform && "40011028".equals(platform.code())) {
-        String[] path = job.path().split("/");
-        if (path.length >= 5 && path[1].equals("v2") && path[2].equals("groups"))
-          directory.dissolveGroup(
-              new Identity(
-                  job.bot(),
-                  EntityType.GROUP,
-                  "group_openid",
-                  URLDecoder.decode(path[3], StandardCharsets.UTF_8)));
+      var cause = error;
+      while (cause instanceof CompletionException && cause.getCause() != null)
+        cause = cause.getCause();
+      synchronized (groups) {
+        var read = snapshotReads.remove(job.id());
+        if (read != null) read.generation().pendingRoles.remove(job.id());
       }
+      if (cause instanceof PlatformException platform) observeError(job, platform.code());
       String state =
-          error instanceof PlatformException p && !p.outcomeKnown() ? "OUTCOME_UNKNOWN" : "FAILED";
+          cause instanceof PlatformException p && !p.outcomeKnown() ? "OUTCOME_UNKNOWN" : "FAILED";
       history.status(Keys.join("outbound", job.id()), state);
       return;
     }
     accept(job, response);
     history.status(Keys.join("outbound", job.id()), "HTTP_ACCEPTED");
+  }
+
+  private void observeError(OutboundQueue.Job job, String code) {
+    String[] path = job.path().split("/", -1);
+    if (!groupPath(path)) return;
+    // The same err_code is also returned when a member-level resource is missing.
+    if ("40011028".equals(code)
+        && job.method().equals("GET")
+        && path.length == 5
+        && path[4].equals("info")) {
+      String id = URLDecoder.decode(path[3], StandardCharsets.UTF_8);
+      var group = group(job.bot(), id);
+      synchronized (groups) {
+        directory.dissolveGroup(group);
+        groups.remove(group);
+      }
+    }
+    if (("40064009".equals(code) || "40064010".equals(code))
+        && job.method().equals("DELETE")
+        && path.length == 6
+        && path[4].equals("messages")
+        && !path[5].isBlank())
+      history.observeAlreadyRecalled(
+          new ChatRef(
+              job.bot(), Scene.GROUP, URLDecoder.decode(path[3], StandardCharsets.UTF_8), ""),
+          URLDecoder.decode(path[5], StandardCharsets.UTF_8));
   }
 
   private MessageEvent outgoing(OutboundQueue.Job job, String messageId) {
@@ -212,9 +464,14 @@ final class ApiObservations implements OutboundQueue.Observer {
           QqJson.string(data.get("union_openid")),
           null,
           true);
-    if (job.path().equals("/users/@me")) {
+    if (path.length == 3 && path[1].equals("users") && path[2].equals("@me")) {
       String user = QqJson.string(data.get("id"));
-      if (!user.isBlank())
+      if (!user.isBlank()) {
+        observeUser(
+            job.bot(),
+            QqMessageParser.member(job.bot(), Scene.SYSTEM, data, Map.of()),
+            now,
+            BotSelfIdentity.Source.USERS_ME);
         directory.upsert(
             new Identity(job.bot(), EntityType.USER, "guild_user_id", user),
             data,
@@ -223,6 +480,7 @@ final class ApiObservations implements OutboundQueue.Observer {
             null,
             null,
             true);
+      }
     }
     if (path.length >= 5 && path[1].equals("v2") && path[2].equals("groups")) {
       var chat = new ChatRef(job.bot(), Scene.GROUP, path[3], "");
@@ -243,6 +501,28 @@ final class ApiObservations implements OutboundQueue.Observer {
         if (path.length == 6) member(job.bot(), chat, "member_openid", data, path[5], now);
         else
           for (var m : list(data, "members")) member(job.bot(), chat, "member_openid", m, "", now);
+      }
+      if (path.length == 5
+          && (path[4].equals("restrict_chat_setting") || path[4].equals("bot_state"))) {
+        var key = group(job.bot(), path[3]);
+        synchronized (groups) {
+          var read = snapshotReads.remove(job.id());
+          if (read == null) return;
+          var targets = read.generation().pendingRoles.remove(job.id());
+          var slot = read.slot();
+          if (groups.get(key) != slot || directory.isGroupDissolved(key)) return;
+          if (path[4].equals("restrict_chat_setting")) {
+            slot.mute = GroupMuteSnapshot.from(path[3], data, now);
+          } else if (slot.generation == read.generation()) {
+            var state = BotGroupState.from(path[3], data, now);
+            String id = state.memberOpenid();
+            boolean identified = id != null && !id.isBlank();
+            if (identified) slot.knownBotMemberOpenid = id;
+            if (!targets.isEmpty() && (!identified || targets.contains(id)))
+              slot.generation = new StateGeneration();
+            else slot.generation.state = state;
+          }
+        }
       }
     }
     if (path.length >= 3 && path[1].equals("guilds")) {

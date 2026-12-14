@@ -6,9 +6,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.Supplier;
 import top.hetaoawa.astra.api.*;
 
-public final class DirectQqApi implements PlatformApi {
+public final class DirectQqApi extends QqPlatformWorkflows {
   private final BotCredentials bot;
   private final HttpClient client;
   private final TokenManager tokens;
@@ -42,6 +43,8 @@ public final class DirectQqApi implements PlatformApi {
 
   public DirectQqApi(
       BotCredentials bot, RouteCatalog routes, HttpClient client, OutboundLimits limits) {
+    super(
+        bot.bot(), new Acknowledgements(Clock.systemUTC(), 8192, Duration.ofMinutes(5)), () -> {});
     this.bot = bot;
     this.routes = routes;
     this.client = client;
@@ -132,7 +135,7 @@ public final class DirectQqApi implements PlatformApi {
             .timeout(bot.timeout())
             .header("Content-Type", "application/json");
     if (!path.equals("/app/getAppAccessToken"))
-      builder.header("Authorization", "QQBot " + tokens.token());
+      builder.header("Authorization", "QQBot " + token(before));
     builder.method(
         method,
         body.isEmpty() && Set.of("GET", "DELETE").contains(method)
@@ -142,7 +145,7 @@ public final class DirectQqApi implements PlatformApi {
     try (var permit = admit(method, path, body, false, before)) {
       transmitted = true;
       return response(
-          client.send(builder.build(), HttpResponse.BodyHandlers.ofString()),
+          send(builder.build(), before),
           method,
           path,
           body,
@@ -156,6 +159,59 @@ public final class DirectQqApi implements PlatformApi {
       throw new PlatformException(
           "QQ API call failed; request was not retried", 0, "", "", !transmitted, e);
     }
+  }
+
+  static final class TokenUnavailable extends PlatformException {
+    TokenUnavailable(PlatformException failure) {
+      super(
+          failure.getMessage(),
+          failure.status(),
+          failure.code(),
+          failure.traceId(),
+          true,
+          failure,
+          failure.headers());
+    }
+  }
+
+  private String token(Runnable before) {
+    try {
+      return tokens.token(before instanceof QueuedTransmission guard ? guard : null);
+    } catch (PlatformException failure) {
+      // The token exchange can have an unknown outcome. The target request never started.
+      throw new TokenUnavailable(failure);
+    }
+  }
+
+  interface QueuedTransmission extends OutboundLimits.Guard {
+    CompletableFuture<HttpResponse<String>> send(
+        Supplier<CompletableFuture<HttpResponse<String>>> transport, boolean targetRequest);
+  }
+
+  private HttpResponse<String> send(HttpRequest request, Runnable before) throws Exception {
+    return send(client, request, before instanceof QueuedTransmission guard ? guard : null, true);
+  }
+
+  static HttpResponse<String> send(
+      HttpClient client, HttpRequest request, QueuedTransmission guard, boolean targetRequest)
+      throws Exception {
+    var handler = HttpResponse.BodyHandlers.ofString();
+    if (guard == null) return client.send(request, handler);
+    var exchange = guard.send(() -> client.sendAsync(request, handler), targetRequest);
+    try {
+      return exchange.get();
+    } catch (InterruptedException interrupted) {
+      exchange.cancel(true);
+      throw interrupted;
+    }
+  }
+
+  static URI uploadUri(String url) {
+    URI uri = URI.create(url);
+    if (!Set.of("http", "https").contains(uri.getScheme())
+        || uri.getHost() == null
+        || uri.getUserInfo() != null) throw new IllegalArgumentException("Invalid upload URL");
+    return uri;
   }
 
   @SuppressWarnings("unchecked")
@@ -218,14 +274,23 @@ public final class DirectQqApi implements PlatformApi {
     return uploadPart(uploadUrl, bytes, headers, () -> {});
   }
 
+  @Override
+  public CompletionStage<ApiResponse> uploadPart(
+      String uploadUrl, byte[] bytes, Map<String, String> headers, Instant deadline) {
+    return uploadPart(
+        uploadUrl,
+        bytes,
+        headers,
+        () -> {
+          if (!Instant.now().isBefore(deadline)) throw QqMediaUploads.expired();
+        });
+  }
+
   CompletionStage<ApiResponse> uploadPart(
       String uploadUrl, byte[] bytes, Map<String, String> headers, Runnable before) {
     boolean transmitted = false;
     try {
-      URI uri = URI.create(uploadUrl);
-      if (!Set.of("http", "https").contains(uri.getScheme())
-          || uri.getHost() == null
-          || uri.getUserInfo() != null) throw new IllegalArgumentException("Invalid upload URL");
+      URI uri = uploadUri(uploadUrl);
       var b =
           HttpRequest.newBuilder(uri)
               .timeout(bot.timeout())
@@ -239,7 +304,7 @@ public final class DirectQqApi implements PlatformApi {
           });
       try (var permit = admit("PUT", uploadUrl, Map.of(), true, before)) {
         transmitted = true;
-        var uploaded = client.send(b.build(), HttpResponse.BodyHandlers.ofString());
+        var uploaded = send(b.build(), before);
         if (uploaded.statusCode() / 100 == 2)
           return CompletableFuture.completedFuture(
               new ApiResponse(
@@ -314,7 +379,7 @@ public final class DirectQqApi implements PlatformApi {
       var request =
           HttpRequest.newBuilder(bot.apiBase().resolve(path))
               .timeout(bot.timeout())
-              .header("Authorization", "QQBot " + tokens.token())
+              .header("Authorization", "QQBot " + token(before))
               .header("Content-Type", "multipart/form-data; boundary=" + boundary)
               .method(method, HttpRequest.BodyPublishers.ofByteArray(data.toByteArray()))
               .build();
@@ -322,7 +387,7 @@ public final class DirectQqApi implements PlatformApi {
         transmitted = true;
         return CompletableFuture.completedFuture(
             response(
-                client.send(request, HttpResponse.BodyHandlers.ofString()),
+                send(request, before),
                 method,
                 path,
                 new LinkedHashMap<>(fields),

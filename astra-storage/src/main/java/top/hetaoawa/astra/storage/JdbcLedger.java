@@ -29,6 +29,14 @@ public final class JdbcLedger implements ProcessingStore {
         .isEmpty();
   }
 
+  @Override
+  public boolean pending(String key) {
+    return !db.jdbc
+        .queryForList(
+            "SELECT 1 FROM astra_events WHERE event_key=? AND state='PENDING'", Integer.class, key)
+        .isEmpty();
+  }
+
   public List<Plan> prepare(Event e, List<Plan> plans) {
     return db.transaction.execute(
         tx -> {

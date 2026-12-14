@@ -90,7 +90,7 @@ public final class EventPump implements AutoCloseable {
     while (processing.get()) {
       try {
         if (!dispatched) {
-          dispatcher.dispatch(event);
+          dispatcher.dispatch(event, codec.alternateKeys(event));
           dispatched = true;
         }
         queue.acknowledge(delivery);

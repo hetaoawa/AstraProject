@@ -1,18 +1,74 @@
 package top.hetaoawa.astra.qq;
 
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import top.hetaoawa.astra.api.*;
 
 public final class QqMessaging implements Messaging {
+  private static final Set<String> GROUP_NOTICES =
+      Set.of("INTERACTION_CREATE", "GROUP_ADD_ROBOT", "GROUP_MSG_RECEIVE");
+  private static final Set<String> C2C_NOTICES =
+      Set.of("INTERACTION_CREATE", "C2C_MSG_RECEIVE", "FRIEND_ADD");
   private final String owner;
   private final BotId bot;
   private final OutboundQueue queue;
+  private final Runnable active;
 
   public QqMessaging(String owner, BotId bot, OutboundQueue queue) {
+    this(owner, bot, queue, () -> {});
+  }
+
+  public QqMessaging(String owner, BotId bot, OutboundQueue queue, Runnable active) {
     this.owner = owner;
     this.bot = bot;
     this.queue = queue;
+    this.active = active;
+  }
+
+  @Override
+  public CompletionStage<ApiResponse> reply(
+      NoticeEvent source, Map<String, Object> body, Duration validity) {
+    try {
+      source = (NoticeEvent) QqEventCodec.normalizeInteraction(source);
+      ChatRef chat = source.chat();
+      check(chat);
+      Set<String> allowed =
+          switch (chat.scene()) {
+            case GROUP -> GROUP_NOTICES;
+            case C2C -> C2C_NOTICES;
+            default -> Set.of();
+          };
+      if (!allowed.contains(source.data().platformType())
+          || chat.id().isBlank()
+          || chat.id().equals("bot"))
+        throw new PlatformException(
+            "Notice cannot be used for a passive reply in this scene",
+            0,
+            "NOTICE_REPLY_UNSUPPORTED",
+            "",
+            true,
+            null);
+      String eventId = source.data().platformEventId();
+      if (eventId == null || eventId.isBlank())
+        throw new PlatformException(
+            "Passive reply requires the outer notice event ID",
+            0,
+            "NOTICE_REPLY_ID_MISSING",
+            "",
+            true,
+            null);
+      if (validity.isNegative() || validity.isZero())
+        throw new IllegalArgumentException("Notice reply validity must be positive");
+      if (body.containsKey("msg_id") || Boolean.parseBoolean(String.valueOf(body.get("is_wakeup"))))
+        throw new IllegalArgumentException("Notice replies cannot use msg_id or is_wakeup");
+      long deadline = source.data().occurredAt().plus(validity).toEpochMilli();
+      var request = new LinkedHashMap<>(body);
+      request.put("event_id", eventId);
+      return queue.submitNoticeReply(owner, chat, path(chat, null), request, deadline, active);
+    } catch (RuntimeException failure) {
+      return CompletableFuture.failedFuture(failure);
+    }
   }
 
   public CompletionStage<ApiResponse> send(ChatRef chat, Map<String, Object> body) {
@@ -24,7 +80,7 @@ public final class QqMessaging implements Messaging {
                 + " deadline policy");
       if ((chat.scene() == Scene.GROUP || chat.scene() == Scene.C2C)
           && !Boolean.parseBoolean(String.valueOf(body.get("is_wakeup"))))
-        return queue.submitAutomaticMessage(owner, chat, path(chat, null), body);
+        return queue.submitAutomaticMessage(owner, chat, path(chat, null), body, active);
       return enqueue(chat, body, 0, "POST", null);
     } catch (Throwable e) {
       return CompletableFuture.failedFuture(e);
@@ -45,7 +101,8 @@ public final class QqMessaging implements Messaging {
             Map.of(),
             body,
             queue.claim(source.chat(), messageId),
-            scene == Scene.GROUP ? source.chat() : null);
+            scene == Scene.GROUP ? source.chat() : null,
+            active);
       }
       Map<String, Object> request = new LinkedHashMap<>(body);
       request.put("msg_id", messageId);
@@ -81,7 +138,8 @@ public final class QqMessaging implements Messaging {
           Map.of(),
           body,
           queue.claim(source.chat(), messageId),
-          source.chat());
+          source.chat(),
+          active);
     } catch (Throwable e) {
       return CompletableFuture.failedFuture(e);
     }
@@ -118,7 +176,8 @@ public final class QqMessaging implements Messaging {
         null,
         null,
         Map.of(),
-        deadline);
+        deadline,
+        active);
   }
 
   private static String path(ChatRef chat, String messageId) {
@@ -137,6 +196,7 @@ public final class QqMessaging implements Messaging {
   }
 
   private void check(ChatRef chat) {
+    active.run();
     if (!bot.equals(chat.bot()))
       throw new IllegalArgumentException("Cross-bot messaging is not allowed in this context");
   }

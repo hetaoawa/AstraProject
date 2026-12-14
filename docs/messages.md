@@ -76,6 +76,12 @@ context.messaging().replyPrivately(groupEvent, userOpenid, MessagePayload.text("
 
 只有平台明确给出相同消息 ID 时，框架才将索引保存为同一历史记录的别名。本地查到记录后，临时索引仍可能已经失效。引用快照没有原消息 ID 时，框架保留已知内容，不补造原消息身份。
 
+## 群公告与机器人状态
+
+`api().moderation().listAnnouncements(group)` 发送 `cursor=&limit=10`。将返回的 `nextCursor()` 传给 `listAnnouncements(group, cursor)` 继续查询，空串表示结束。第三个参数可指定每页 1 至 50 项。按 `items()` 的原顺序展示，首页的入群须知（`instruction`）在前，随后是按发布时间倒序的公告（`announcement`）。平台拒绝访问时会收到带原错误码的 `PlatformException`，例如 `11253`。
+
+`botState(group).thenApply(BotGroupState::adminPermissions)` 可读取权限快照。每项的 `groupAuthorized()` 表示群主是否授权，缺失时为 `null`，空列表表示未取得权限项。权限变更事件的增量字段为 `enabled`。四种[群设置与角色通知](events.md#群设置与角色通知)均不支持被动回复，即使带事件 ID 也返回 `NOTICE_REPLY_UNSUPPORTED`。
+
 ## 常用请求
 
 ```java

@@ -86,17 +86,27 @@ public final class QqEventCodec implements EventCodec {
                 node.hasNonNull("operator")
                     ? QqJson.MAPPER.treeToValue(node.get("operator"), PlatformMember.class)
                     : null);
-        case "NoticeEvent" ->
-            new NoticeEvent(
-                data,
-                node.hasNonNull("memberChange")
-                    ? QqJson.MAPPER.treeToValue(node.get("memberChange"), MemberChange.class)
-                    : null,
-                node.hasNonNull("details")
-                    ? QqJson.MAPPER.treeToValue(
-                        node.get("details"),
-                        QqNoticeParser.storedType(node.path("detailsKind").asText()))
-                    : null);
+        case "NoticeEvent" -> {
+          var memberChange =
+              node.hasNonNull("memberChange")
+                  ? QqJson.MAPPER.treeToValue(node.get("memberChange"), MemberChange.class)
+                  : null;
+          var details =
+              node.hasNonNull("details")
+                  ? QqJson.MAPPER.treeToValue(
+                      node.get("details"),
+                      QqNoticeParser.storedType(node.path("detailsKind").asText()))
+                  : null;
+          String type = data.platformType();
+          if (isBotSetting(type) || type.equals("GROUP_MEMBER_ROLE_CHANGE")) {
+            if (details == null) details = QqNoticeParser.parse(type, data.raw());
+            if (memberChange == null && type.equals("GROUP_MEMBER_ROLE_CHANGE"))
+              memberChange = QqMemberEvents.change(
+                  data.bot(), data.chat().scene(), type, data.raw(), data.occurredAt());
+            yield new NoticeEvent(data, memberChange, details);
+          }
+          yield normalizeInteraction(new NoticeEvent(data, memberChange, details));
+        }
         case "RequestEvent" ->
             new RequestEvent(
                 data,
@@ -223,15 +233,9 @@ public final class QqEventCodec implements EventCodec {
               raw.get("user_openid"),
               author.get("id"));
     } else if (type.equals("INTERACTION_CREATE")) {
-      long chatType = QqJson.number(raw.get("chat_type"), -1);
-      scene =
-          chatType == 1
-              ? Scene.GROUP
-              : chatType == 2 ? Scene.C2C : chatType == 0 ? Scene.CHANNEL : Scene.SYSTEM;
-      chatId =
-          scene == Scene.GROUP
-              ? group
-              : scene == Scene.C2C ? QqJson.string(raw.get("user_openid")) : channel;
+      var legacy = legacyInteractionChat(bot, raw);
+      scene = legacy.scene();
+      chatId = legacy.id();
     } else {
       scene = Scene.SYSTEM;
       chatId = first(raw.get("guild_id"), "bot");
@@ -259,6 +263,7 @@ public final class QqEventCodec implements EventCodec {
                     raw.get("user_id"),
                     raw.get("author_id"),
                     resolved.get("user_id"));
+    if (isBotSetting(type)) actorId = QqJson.string(raw.get("op_member_openid"));
     Identity actor =
         actorId.isBlank()
             ? null
@@ -293,9 +298,17 @@ public final class QqEventCodec implements EventCodec {
     if (message) {
       if (messageId.isBlank()) throw new IllegalArgumentException("Message ID missing");
       String text = QqJson.string(raw.get("content"));
-      boolean toMe = scene == Scene.C2C || scene == Scene.CHANNEL_DM || type.contains("AT_MESSAGE");
+      var content = QqMessageParser.parse(bot, scene, raw, key);
+      boolean toMe =
+          scene == Scene.C2C
+              || scene == Scene.CHANNEL_DM
+              || type.contains("AT_MESSAGE")
+              || (type.equals("GROUP_MESSAGE_CREATE")
+                  && content.mentions().stream()
+                      .anyMatch(mention -> Boolean.TRUE.equals(mention.isYou())));
       return new MessageEvent(
-          data, reconstructMessage(chat, key, messageId, index, text, toMe, raw));
+          data,
+          new Message(messageId, index, text, buildSegments(text, raw), toMe, raw, content));
     }
     if (recall)
       return new MessageRecallEvent(
@@ -311,6 +324,9 @@ public final class QqEventCodec implements EventCodec {
               target,
               QqMessageParser.parse(bot, scene, target, key)),
           QqMessageParser.member(bot, scene, QqJson.object(raw.get("op_user")), Map.of()));
+    if (type.equals("GROUP_MEMBER_ROLE_CHANGE"))
+      return new NoticeEvent(data, QqMemberEvents.change(bot, scene, type, raw, time),
+          QqNoticeParser.parse(type, raw));
     if (type.equals("GROUP_JOIN_REQUEST"))
       return new RequestEvent(data, QqMemberEvents.request(bot, raw));
     if (Set.of(
@@ -362,11 +378,108 @@ public final class QqEventCodec implements EventCodec {
         || type.startsWith("OPEN_FORUM_")
         || type.equals("INTERACTION_CREATE")
         || type.equals("SUBSCRIBE_MESSAGE_STATUS"))
-      return new NoticeEvent(data, null, QqNoticeParser.parse(type, raw));
+      return normalizeInteraction(new NoticeEvent(data, null, QqNoticeParser.parse(type, raw)));
     return new RawEvent(data);
   }
 
+  /** Normalizes live and persisted interactions while preserving the ledger key. */
+  public static Event normalizeInteraction(Event event) {
+    if (!(event instanceof NoticeEvent notice)
+        || !"INTERACTION_CREATE".equals(event.data().platformType())) return event;
+    var original = notice.data();
+    var interaction =
+        original.raw().isEmpty() && notice.details() instanceof NoticePayload.Interaction stored
+            ? stored
+            : QqTypedData.read(NoticePayload.Interaction.class, original.raw());
+    var oldChat = original.chat();
+    Scene scene = interaction.interactionScene(oldChat.scene());
+    String id =
+        switch (scene) {
+          case GROUP -> interaction.groupOpenid();
+          case C2C -> interaction.userOpenid();
+          case CHANNEL -> interaction.channelId();
+          default -> "bot";
+        };
+    var chat =
+        new ChatRef(oldChat.bot(), scene, id, scene == Scene.CHANNEL ? interaction.guildId() : "");
+    Identity legacyActor = original.actor();
+    if (scene == Scene.GROUP && !original.raw().isEmpty()) {
+      var raw = original.raw();
+      String member =
+          first(
+              QqJson.object(raw.get("author")).get("member_openid"),
+              raw.get("member_openid"),
+              raw.get("op_member_openid"));
+      legacyActor =
+          member.isBlank()
+              ? null
+              : new Identity(chat.bot(), EntityType.USER, "member_openid", member);
+    }
+    return new NoticeEvent(
+        new EventData(
+            original.key(),
+            original.platformType(),
+            original.platformEventId(),
+            chat,
+            interaction.actor(chat, legacyActor),
+            original.occurredAt(),
+            original.raw()),
+        notice.memberChange(),
+        interaction);
+  }
+
+  @Override
+  public List<String> alternateKeys(Event event) {
+    if (event instanceof MessageEvent message
+        && MESSAGE_EVENT_TYPES.contains(event.data().platformType())) {
+      var raw = event.data().raw();
+      var target =
+          raw.get("message") instanceof Map<?, ?> ? QqJson.object(raw.get("message")) : raw;
+      if (QqJson.string(target.get("msg_seq")).isBlank()) return List.of();
+      String current =
+          Keys.join("message", message.chat().key(), message.message().id(), index(target));
+      String legacy =
+          Keys.join("message", message.chat().key(), message.message().id(), index(target, true));
+      if (!current.equals(legacy)) return List.of(event.key().equals(current) ? legacy : current);
+    }
+    if (event instanceof NoticeEvent
+        && "INTERACTION_CREATE".equals(event.data().platformType())
+        && !QqJson.string(event.data().platformEventId()).isBlank()) {
+      String normalized = interactionKey(event.chat(), event.data().platformEventId());
+      var raw = event.data().raw();
+      String legacy =
+          interactionKey(legacyInteractionChat(event.bot(), raw), event.data().platformEventId());
+      if (!normalized.equals(legacy))
+        return List.of(event.key().equals(legacy) ? normalized : legacy);
+    }
+    return List.of();
+  }
+
+  private static ChatRef legacyInteractionChat(BotId bot, Map<String, Object> raw) {
+    var target = raw.get("message") instanceof Map<?, ?> ? QqJson.object(raw.get("message")) : raw;
+    String group = QqJson.string(raw.get("group_openid"));
+    String channel = QqJson.string(target.get("channel_id"));
+    String guild = QqJson.string(target.get("guild_id"));
+    if (!group.isBlank()) return new ChatRef(bot, Scene.GROUP, group, guild);
+    if (!channel.isBlank()) return new ChatRef(bot, Scene.CHANNEL, channel, guild);
+    long chatType = QqJson.number(raw.get("chat_type"), -1);
+    Scene scene =
+        chatType == 0
+            ? Scene.CHANNEL
+            : chatType == 1 ? Scene.GROUP : chatType == 2 ? Scene.C2C : Scene.SYSTEM;
+    String id = scene == Scene.C2C ? first(raw.get("user_openid"), "bot") : "bot";
+    return new ChatRef(bot, scene, id, guild);
+  }
+
+  private static String interactionKey(ChatRef chat, String id) {
+    return Keys.join("event", chat.key(), "INTERACTION_CREATE", id);
+  }
+
   public static String index(Map<String, Object> body) {
+    return index(body, false);
+  }
+
+  private static String index(Map<String, Object> body, boolean legacyKey) {
     var scene = QqJson.object(body.get("message_scene"));
     if (scene.get("ext") instanceof List<?> list)
       for (Object entry : list) {
@@ -376,7 +489,7 @@ public final class QqEventCodec implements EventCodec {
     return first(
         body.get("msg_idx"),
         QqJson.object(body.get("ext_info")).get("ref_idx"),
-        body.get("msg_seq"));
+        legacyKey ? body.get("msg_seq") : null);
   }
 
   private static String first(Object... values) {
@@ -387,16 +500,33 @@ public final class QqEventCodec implements EventCodec {
     return "";
   }
 
+  private static boolean isBotSetting(String type) {
+    return switch (type) {
+      case "GROUP_BOT_PROACTIVE_MSG_CHANGE", "GROUP_BOT_RECV_SCOPE_CHANGE",
+          "GROUP_BOT_PERMISSION_CHANGE" -> true;
+      default -> false;
+    };
+  }
+
   private static Instant parseTime(String value) {
+    Instant time;
     try {
-      return Instant.parse(value);
-    } catch (Exception e) {
+      time = Instant.parse(value);
+    } catch (DateTimeException e) {
       try {
-        return OffsetDateTime.parse(value).toInstant();
-      } catch (Exception ignored) {
+        time = OffsetDateTime.parse(value).toInstant();
+      } catch (DateTimeException ignored) {
         long ts = QqJson.number(value, -1);
-        return ts >= 0 ? Instant.ofEpochSecond(ts) : Instant.now();
+        if (ts < 0 || ts > Instant.MAX.getEpochSecond()) return Instant.now();
+        time = Instant.ofEpochSecond(ts);
       }
+    }
+    try {
+      // Directory and history timestamps must fit a signed millisecond value.
+      time.toEpochMilli();
+      return time;
+    } catch (ArithmeticException overflow) {
+      return Instant.now();
     }
   }
 

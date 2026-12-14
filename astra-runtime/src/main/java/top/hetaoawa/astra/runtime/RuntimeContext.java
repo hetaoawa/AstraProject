@@ -1,5 +1,6 @@
 package top.hetaoawa.astra.runtime;
 
+import java.net.URI;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -20,6 +21,8 @@ final class RuntimeContext implements PluginContext {
   private final History history;
   private EventArchive archive;
   private PluginRouteTable routes;
+  private ApiObservations apiObservations;
+  private BotSelf botSelf;
   private final Sessions sessions;
   private final Tasks tasks;
   private final Services services;
@@ -42,8 +45,8 @@ final class RuntimeContext implements PluginContext {
     this.bot = bot;
     this.registry = registry;
     this.generation = registry.generation(owner, bot);
-    this.messaging = new QqMessaging(owner, bot, outbound);
-    this.api = outbound.owned(owner, bot);
+    this.messaging = new QqMessaging(owner, bot, outbound, this::requireEnabled);
+    this.api = outbound.owned(owner, bot, this::requireEnabled);
     this.directory = new ScopedDirectory(directory, owner, bot);
     this.history = new ScopedHistory(history, bot);
     this.sessions = sessions.owned(owner, this);
@@ -95,7 +98,8 @@ final class RuntimeContext implements PluginContext {
       ServiceRegistry services,
       Map<String, Object> configuration,
       JdbcEventArchive archive,
-      PluginRouteTable routes) {
+      PluginRouteTable routes,
+      ApiObservations apiObservations) {
     this(
         owner,
         bot,
@@ -109,6 +113,9 @@ final class RuntimeContext implements PluginContext {
         configuration,
         archive);
     this.routes = routes;
+    this.apiObservations = apiObservations;
+    if (apiObservations != null)
+      this.botSelf = apiObservations.botSelf(bot, api, this::requireEnabled);
   }
 
   public HttpRoutes httpRoutes() {
@@ -169,6 +176,20 @@ final class RuntimeContext implements PluginContext {
         return messaging.reply(source, body);
       }
 
+      @Override
+      public CompletionStage<ApiResponse> reply(
+          NoticeEvent source, Map<String, Object> body, Duration validity) {
+        requireEnabled();
+        return messaging.reply(source, body, validity);
+      }
+
+      @Override
+      public CompletionStage<ApiResponse> replyPrivately(
+          MessageEvent source, String userOpenid, Map<String, Object> body) {
+        requireEnabled();
+        return messaging.replyPrivately(source, userOpenid, body);
+      }
+
       public CompletionStage<ApiResponse> recall(ChatRef chat, String id) {
         requireEnabled();
         return messaging.recall(chat, id);
@@ -178,6 +199,18 @@ final class RuntimeContext implements PluginContext {
 
   public PlatformApi api() {
     return new PlatformApi() {
+      public Moderation moderation() {
+        return new Moderation(
+            this,
+            bot,
+            group -> {
+              requireEnabled();
+              return apiObservations == null
+                  ? Optional.empty()
+                  : apiObservations.cachedMuteSettings(bot, group);
+            });
+      }
+
       public Map<String, ApiOperation> operations() {
         return api.operations();
       }
@@ -201,6 +234,48 @@ final class RuntimeContext implements PluginContext {
           String url, byte[] bytes, Map<String, String> headers) {
         requireEnabled();
         return api.uploadPart(url, bytes, headers);
+      }
+
+      @Override
+      public CompletionStage<ApiResponse> uploadPart(
+          String url, byte[] bytes, Map<String, String> headers, Instant deadline) {
+        requireEnabled();
+        return api.uploadPart(url, bytes, headers, deadline);
+      }
+
+      @Override
+      public CompletionStage<InteractionAckResult> ackInteraction(
+          NoticeEvent event, InteractionAckResult.Code code) {
+        requireEnabled();
+        return api.ackInteraction(event, code);
+      }
+
+      @Override
+      public CompletionStage<InboundMediaResult> downloadInbound(
+          InboundAttachment attachment, boolean preferWav, int maxBytes, Duration timeout) {
+        requireEnabled();
+        return api.downloadInbound(attachment, preferWav, maxBytes, timeout);
+      }
+
+      @Override
+      public CompletionStage<MediaImageResult> uploadMarkdownImage(
+          String filename, String contentType, byte[] bytes) {
+        requireEnabled();
+        return api.uploadMarkdownImage(filename, contentType, bytes);
+      }
+
+      @Override
+      public CompletionStage<MediaUploadResult> uploadMedia(
+          ChatRef target, MediaUploadResult.Type type, String filename, byte[] bytes) {
+        requireEnabled();
+        return api.uploadMedia(target, type, filename, bytes);
+      }
+
+      @Override
+      public CompletionStage<MediaUploadResult> uploadMedia(
+          ChatRef target, MediaUploadResult.Type type, URI url) {
+        requireEnabled();
+        return api.uploadMedia(target, type, url);
       }
 
       public CompletionStage<ApiResponse> multipart(
@@ -350,6 +425,10 @@ final class RuntimeContext implements PluginContext {
       }
 
       public <T> Optional<T> find(Class<T> type) {
+        if (type == BotSelf.class && botSelf != null) {
+          requireEnabled();
+          return Optional.of(type.cast(botSelf));
+        }
         return services.find(type);
       }
 

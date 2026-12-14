@@ -15,6 +15,7 @@ v2_groups_group_openid_approval_join_request_member_openid.post	POST	/v2/groups/
 v2_groups_group_openid_batch_remove_members.post	POST	/v2/groups/{group_openid}/batch_remove_members	群成员批量移除	https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_batch_remove_members.post.html
 v2_groups_group_openid_bot_state.get	GET	/v2/groups/{group_openid}/bot_state	获取机器人群内状态	https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html
 v2_groups_group_openid_files.post	POST	/v2/groups/{group_openid}/files	群聊富媒体上传	https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_files.post.html
+v2_groups_group_openid_announces.get	GET	/v2/groups/{group_openid}/announces	查询群公告列表	https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_announces.get.html
 v2_groups_group_openid_info.get	GET	/v2/groups/{group_openid}/info	获取群基本信息	https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_info.get.html
 v2_groups_group_openid_join_request_list.get	GET	/v2/groups/{group_openid}/join_request_list	入群申请列表拉取	https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_join_request_list.get.html
 v2_groups_group_openid_member_blacklist.post	POST	/v2/groups/{group_openid}/member_blacklist	群黑名单操作	https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_member_blacklist.post.html

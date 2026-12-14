@@ -17,6 +17,24 @@ public interface History {
     return findByIndex(chat, index);
   }
 
+  /**
+   * Resolves a locally stored quote target in the supplied chat, including its bot. A stable index
+   * may be used on its own; temporary indexes are skipped. An explicit message ID is used if the
+   * index is unusable, missing locally, or points to a different message. Empty means no local hit.
+   */
+  default Optional<MessageRecord> findReference(ChatRef chat, MessageContent.Reference reference) {
+    if (!enabled()) throw new HistoryDisabledException();
+    var index = reference.index();
+    String id = reference.messageId();
+    boolean hasId = id != null && !id.isBlank();
+    if (index != null && index.reusable()) {
+      var match =
+          findByIndex(chat, index.value()).filter(row -> !hasId || id.equals(row.message().id()));
+      if (match.isPresent()) return match;
+    }
+    return hasId ? find(chat, id, null) : Optional.empty();
+  }
+
   Optional<Context> context(ContextQuery query);
 
   Page<MessageRecord> search(Query query);

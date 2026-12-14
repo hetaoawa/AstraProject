@@ -22,6 +22,8 @@ public final class QqMessageParser {
     var context = QqJson.object(raw.get("message_scene"));
     var ext = strings(context.get("ext"));
     String ref = extValue(ext, "ref_msg_idx"), idx = QqEventCodec.index(raw);
+    if (ref.isBlank()) ref = QqJson.string(raw.get("ref_msg_idx"));
+    if (ref.isBlank()) ref = QqJson.string(QqJson.object(raw.get("ext_info")).get("ref_msg_idx"));
     var elements = elements(bot, scene, raw.get("msg_elements"), eventKey, 0);
     var reference = QqJson.object(raw.get("message_reference"));
     Integer type = integer(raw.get("message_type"));
@@ -29,8 +31,7 @@ public final class QqMessageParser {
     MessageContent.Reference quote =
         Objects.equals(type, 103) || !ref.isEmpty() || !reference.isEmpty()
             ? new MessageContent.Reference(
-                MessageIndex.observed(
-                    ref.isEmpty() ? QqJson.string(reference.get("message_id")) : ref, eventKey),
+                MessageIndex.observed(ref, eventKey),
                 QqJson.string(reference.get("message_id")),
                 bool(reference.get("ignore_get_message_error")),
                 body,
@@ -100,6 +101,7 @@ public final class QqMessageParser {
                 scene == Scene.GROUP
                     ? "member_openid"
                     : scene == Scene.C2C ? "user_openid" : "id"));
+    // Preserve the legacy identity; sender evidence checks the explicit author field.
     if (id.isBlank()) id = QqJson.string(user.get("id"));
     var merged = new LinkedHashMap<>(user);
     merged.putAll(membership);

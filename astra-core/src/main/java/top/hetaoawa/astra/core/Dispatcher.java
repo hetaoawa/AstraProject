@@ -49,8 +49,46 @@ public final class Dispatcher {
   }
 
   public void dispatch(Event event) {
+    dispatch(event, List.of());
+  }
+
+  void dispatch(Event event, List<String> alternateKeys) {
     awaitInfrastructure();
-    if (store.completed(event.key())) return;
+    if (store.completed(event.key()) || alternateKeys.stream().anyMatch(store::completed)) return;
+    if (!alternateKeys.isEmpty() && !store.pending(event.key())) {
+      for (String key : alternateKeys)
+        if (store.pending(key)) {
+          dispatchPending(withKey(event, key));
+          return;
+        }
+    }
+    dispatchPending(event);
+  }
+
+  private static Event withKey(Event event, String key) {
+    var original = event.data();
+    var data =
+        new EventData(
+            key,
+            original.platformType(),
+            original.platformEventId(),
+            original.chat(),
+            original.actor(),
+            original.occurredAt(),
+            original.raw());
+    return switch (event) {
+      case MessageEvent m -> new MessageEvent(data, m.message());
+      case NoticeEvent n -> new NoticeEvent(data, n.memberChange(), n.details());
+      case MessageRecallEvent r ->
+          new MessageRecallEvent(
+              data, r.messageId(), r.messageIndex(), r.originalMessage(), r.operator());
+      case MetaEvent m -> new MetaEvent(data, m.details());
+      case RequestEvent r -> new RequestEvent(data, r.request());
+      case RawEvent ignored -> new RawEvent(data);
+    };
+  }
+
+  private void dispatchPending(Event event) {
     observations.observe(event);
     Optional<SessionManager.Match> session =
         event instanceof MessageEvent m

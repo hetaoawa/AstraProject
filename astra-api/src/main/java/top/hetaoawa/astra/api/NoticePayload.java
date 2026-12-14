@@ -1,11 +1,79 @@
 package top.hetaoawa.astra.api;
 
 import java.time.Instant;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Objects;
+import java.util.Locale;
 import java.util.Map;
 
 /** Known QQ notices. Nullable fields remain unknown; raw preserves future fields. */
 public sealed interface NoticePayload {
+  record GroupBotProactiveMsgChange(
+      Long timestamp,
+      String groupOpenid,
+      String botOpenid,
+      String opMemberOpenid,
+      Boolean allowProactiveMsg,
+      Boolean previousAllowProactiveMsg,
+      Map<String, Object> raw)
+      implements NoticePayload {
+    public GroupBotProactiveMsgChange {
+      raw = immutableRaw(raw);
+    }
+  }
+
+  record GroupBotRecvScopeChange(
+      Long timestamp,
+      String groupOpenid,
+      String botOpenid,
+      String opMemberOpenid,
+      String recvMsgSetting,
+      String previousRecvMsgSetting,
+      Map<String, Object> raw)
+      implements NoticePayload {
+    public GroupBotRecvScopeChange {
+      raw = immutableRaw(raw);
+    }
+  }
+
+  record GroupBotPermissionChange(
+      Long timestamp,
+      String groupOpenid,
+      String botOpenid,
+      String opMemberOpenid,
+      List<BotPermissionChangeItem> changes,
+      Map<String, Object> raw)
+      implements NoticePayload {
+    public GroupBotPermissionChange {
+      raw = immutableRaw(raw);
+      changes = changes == null ? List.of()
+          : changes.stream().filter(Objects::nonNull).toList();
+    }
+  }
+
+  record GroupMemberRoleChange(
+      Long timestamp,
+      String groupOpenid,
+      String memberOpenid,
+      String opMemberOpenid,
+      String memberRole,
+      String previousMemberRole,
+      List<BotPermissionItem> adminPermissions,
+      Map<String, Object> raw)
+      implements NoticePayload {
+    public GroupMemberRoleChange {
+      raw = immutableRaw(raw);
+      adminPermissions = adminPermissions == null ? List.of()
+          : adminPermissions.stream().filter(Objects::nonNull).toList();
+    }
+  }
+
+  private static Map<String, Object> immutableRaw(Map<String, Object> raw) {
+    return raw == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(raw));
+  }
+
   record Guild(
       String id,
       String name,
@@ -85,7 +153,68 @@ public sealed interface NoticePayload {
       Integer version,
       String applicationId,
       Map<String, Object> raw)
-      implements NoticePayload {}
+      implements NoticePayload {
+    /** Resolves the scene only when the metadata and target agree. */
+    public Scene interactionScene(Scene fallback) {
+      Scene named =
+          switch (scene == null ? "" : scene.toLowerCase(Locale.ROOT)) {
+            case "group" -> Scene.GROUP;
+            case "c2c" -> Scene.C2C;
+            case "guild" -> Scene.CHANNEL;
+            default -> null;
+          };
+      Scene numbered =
+          switch (chatType == null ? -1 : chatType) {
+            case 0 -> Scene.CHANNEL;
+            case 1 -> Scene.GROUP;
+            case 2 -> Scene.C2C;
+            default -> null;
+          };
+      if ((present(scene) && named == null)
+          || ((chatType != null || raw != null && raw.get("chat_type") != null) && numbered == null)
+          || (named != null && numbered != null && named != numbered)) return Scene.SYSTEM;
+
+      boolean group = present(groupOpenid);
+      boolean user = present(userOpenid);
+      boolean channel = present(channelId);
+      if ((group ? 1 : 0) + (user ? 1 : 0) + (channel ? 1 : 0) != 1) return Scene.SYSTEM;
+      Scene target = group ? Scene.GROUP : user ? Scene.C2C : Scene.CHANNEL;
+      if ((target != Scene.GROUP && present(groupMemberOpenid))
+          || (target != Scene.CHANNEL && present(guildId))) return Scene.SYSTEM;
+      return (named == null || named == target) && (numbered == null || numbered == target)
+          ? target
+          : Scene.SYSTEM;
+    }
+
+    /** Returns a scene-specific operator, allowing an older actor of the same identity kind. */
+    public Identity actor(ChatRef chat, Identity fallback) {
+      Scene source = interactionScene(chat.scene());
+      if (source == Scene.SYSTEM) return null;
+      String value =
+          switch (source) {
+            case GROUP -> groupMemberOpenid;
+            case C2C -> userOpenid;
+            default -> data == null || data.resolved() == null ? null : data.resolved().userId();
+          };
+      String kind =
+          switch (source) {
+            case GROUP -> "member_openid";
+            case C2C -> "user_openid";
+            default -> "guild_user_id";
+          };
+      if (present(value)) return new Identity(chat.bot(), EntityType.USER, kind, value);
+      return fallback != null
+              && chat.bot().equals(fallback.bot())
+              && fallback.type() == EntityType.USER
+              && kind.equals(fallback.kind())
+          ? fallback
+          : null;
+    }
+
+    private static boolean present(String value) {
+      return value != null && !value.isBlank();
+    }
+  }
 
   record InteractionData(Integer type, Resolved resolved, Map<String, Object> raw) {}
 

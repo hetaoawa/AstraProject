@@ -32,6 +32,35 @@ public record Message(
     return text;
   }
 
+  /**
+   * Returns a preview bounded by UTF-16 code units. A complete structured display takes precedence
+   * over the received text. A zero budget yields an empty preview.
+   */
+  public Preview preview(int maxUtf16Units) {
+    if (maxUtf16Units < 0) throw new IllegalArgumentException("Negative preview budget");
+    boolean parsedComplete = content != null && content.hasCompleteDisplay();
+    String source = parsedComplete ? displayText() : text;
+    int originalLength = source.length();
+    if (originalLength <= maxUtf16Units)
+      return new Preview(source, originalLength, originalLength, false, parsedComplete);
+
+    String ellipsis = "...".substring(0, Math.min(maxUtf16Units, 3));
+    int end = maxUtf16Units - ellipsis.length();
+    if (end > 0
+        && Character.isHighSurrogate(source.charAt(end - 1))
+        && Character.isLowSurrogate(source.charAt(end))) end--;
+    return new Preview(
+        source.substring(0, end) + ellipsis,
+        originalLength,
+        end + ellipsis.length(),
+        true,
+        parsedComplete);
+  }
+
+  /** Lengths count UTF-16 units. {@code parsedComplete} is true when using the structured display. */
+  public record Preview(
+      String text, int originalLength, int previewLength, boolean truncated, boolean parsedComplete) {}
+
   public Message {
     index = index == null ? "" : index;
     text = text == null ? "" : text;

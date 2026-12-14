@@ -10,6 +10,10 @@ public interface ProcessingStore {
 
   boolean completed(String eventKey);
 
+  default boolean pending(String eventKey) {
+    return false;
+  }
+
   List<Plan> prepare(Event event, List<Plan> handlers);
 
   boolean start(String eventKey, String handlerId);

@@ -329,6 +329,18 @@ public final class JdbcDirectory implements Directory, ObservationStore {
       String union,
       ChatRef memberOf,
       boolean active) {
+    upsert(id, fields, source, observed, union, memberOf, active, false);
+  }
+
+  private void upsert(
+      Identity id,
+      Map<String, Object> fields,
+      String source,
+      Instant observed,
+      String union,
+      ChatRef memberOf,
+      boolean active,
+      boolean weak) {
     int identityIndex = lockIndex(id);
     int groupIndex =
         memberOf != null && memberOf.scene() == Scene.GROUP
@@ -340,7 +352,7 @@ public final class JdbcDirectory implements Directory, ObservationStore {
     firstLock.lock();
     if (secondLock != firstLock) secondLock.lock();
     try {
-      upsertLocked(id, fields, source, observed, union, memberOf, active);
+      upsertLocked(id, fields, source, observed, union, memberOf, active, weak);
     } finally {
       if (secondLock != firstLock) secondLock.unlock();
       firstLock.unlock();
@@ -354,17 +366,29 @@ public final class JdbcDirectory implements Directory, ObservationStore {
       Instant observed,
       String union,
       ChatRef memberOf,
-      boolean active) {
+      boolean active,
+      boolean weak) {
     var oldEntry = storedEntry(id);
     var old = oldEntry.map(CachedProfile::profile);
     if (old.map(p -> DISSOLVED_SOURCE.equals(p.source())).orElse(false)) return;
     Map<String, Object> merged =
         new LinkedHashMap<>(old.map(Profile::fields).orElse(Map.of()));
+    // Ordinary notices advance lastSeen independently of authoritative group info.
+    boolean groupInfo = id.type() == EntityType.GROUP && fields.containsKey("group_info_updated_at");
+    boolean staleInfo = groupInfo && merged.get("group_info_updated_at") instanceof Number previous
+        && observed.toEpochMilli() < previous.longValue();
+    if (groupInfo && !staleInfo) {
+      merged.remove("owner_openid");
+      merged.remove("owner_union_openid");
+      merged.put("group_info_updated_at", observed.toEpochMilli());
+    }
     if (memberOf != null) merged.remove("member_nickname");
     Set<String> relationshipFields =
         Set.of("nick", "member_nickname", "roles", "member_role", "joined_at");
     fields.forEach(
         (k, v) -> {
+          if (groupInfo && (k.equals("group_info_updated_at")
+              || (staleInfo && (k.equals("owner_openid") || k.equals("owner_union_openid"))))) return;
           if ((memberOf == null || !relationshipFields.contains(k))
               && v != null
               && (!(v instanceof String s) || !s.isBlank())
@@ -402,9 +426,10 @@ public final class JdbcDirectory implements Directory, ObservationStore {
     boolean trackMember = memberOf != null && !isGroupDissolved(memberOf);
     String relation = trackMember ? Keys.join(memberOf.key(), id.key()) : null;
     CachedMember cachedMember = trackMember ? memberCache.get(relation) : null;
+    boolean mayUpdateMember = trackMember && !(weak && cachedMember != null && !cachedMember.active());
     Map<String, Object> fastMembership = null;
     boolean memberNeedsWrite = false;
-    if (trackMember) {
+    if (mayUpdateMember) {
       if (cachedMember == null) {
         memberNeedsWrite = true;
       } else {
@@ -441,7 +466,7 @@ public final class JdbcDirectory implements Directory, ObservationStore {
       profileCache.put(
           id.key(),
           new CachedProfile(updatedProfile, display, oldEntry.get().persistedLastSeen()));
-      if (trackMember && cachedMember != null && time > cachedMember.lastSeen())
+      if (mayUpdateMember && cachedMember != null && time > cachedMember.lastSeen())
         memberCache.put(
             relation,
             new CachedMember(
@@ -508,7 +533,8 @@ public final class JdbcDirectory implements Directory, ObservationStore {
             CachedMember existing = cachedMember;
             if (existing == null) {
               existing =
-                  db.jdbc
+                  db
+                      .jdbc
                       .query(
                           "SELECT fields_json,active_flag,source,last_seen FROM astra_members WHERE"
                               + " relation_key=?",
@@ -525,7 +551,7 @@ public final class JdbcDirectory implements Directory, ObservationStore {
                       .findFirst()
                       .orElse(null);
             }
-            if (existing != null && time < existing.lastSeen()) {
+            if (existing != null && (time < existing.lastSeen() || weak && !existing.active())) {
               persistedMember[0] = existing;
               return;
             }
@@ -563,7 +589,8 @@ public final class JdbcDirectory implements Directory, ObservationStore {
                   time);
             }
             persistedMember[0] =
-                new CachedMember(memberOf.key(), active, Map.copyOf(membership), source, time, time);
+                new CachedMember(
+                    memberOf.key(), active, Map.copyOf(membership), source, time, time);
           }
         });
 
@@ -581,6 +608,11 @@ public final class JdbcDirectory implements Directory, ObservationStore {
     String type = e.data().platformType();
     Instant time = e.data().occurredAt();
     var chat = e.chat();
+    if (type.equals("GROUP_MEMBER_ROLE_CHANGE")
+        && (chat.scene() != Scene.GROUP
+            || !(raw.get("group_openid") instanceof String group)
+            || group.isBlank()
+            || !group.equals(chat.id()))) return;
     if (chat.scene() == Scene.GROUP) {
       Map<String, Object> fields = new LinkedHashMap<>();
       if (raw.containsKey("group_name")) {
@@ -618,7 +650,8 @@ public final class JdbcDirectory implements Directory, ObservationStore {
           null,
           null,
           true);
-    if (e.actor() != null) {
+    boolean memberNotice = e instanceof NoticeEvent notice && notice.memberChange() != null;
+    if (e.actor() != null && !memberNotice) {
       Map<String, Object> author =
           raw.get("author") instanceof Map<?, ?> m
               ? (Map<String, Object>) m
@@ -637,7 +670,7 @@ public final class JdbcDirectory implements Directory, ObservationStore {
       ChatRef relation =
           type.startsWith("GUILD_MEMBER") && !chat.guildId().isBlank()
               ? new ChatRef(e.bot(), Scene.SYSTEM, chat.guildId(), chat.guildId())
-              : !type.equals("GROUP_JOIN_REQUEST")
+              : !(e instanceof RequestEvent)
                       && (chat.scene() == Scene.GROUP || chat.scene() == Scene.CHANNEL)
                   ? chat
                   : null;
@@ -648,7 +681,8 @@ public final class JdbcDirectory implements Directory, ObservationStore {
           time,
           text(author.get("union_openid")),
           relation,
-          !type.endsWith("MEMBER_REMOVE"));
+          !type.endsWith("MEMBER_REMOVE"),
+          !(e instanceof MessageEvent));
     }
     if (e instanceof MessageEvent message && message.message().content() != null) {
       for (var mentioned : message.message().content().mentions())
@@ -657,12 +691,13 @@ public final class JdbcDirectory implements Directory, ObservationStore {
             type,
             time,
             chat.scene() == Scene.GROUP || chat.scene() == Scene.CHANNEL ? chat : null,
+            true,
             true);
     }
     if (e instanceof RequestEvent request && request.request() != null) {
-      observeMember(request.request().applicant(), type, time, null, true);
-      observeMember(request.request().inviter(), type, time, chat, true);
-      observeMember(request.request().operator(), type, time, chat, true);
+      observeMember(request.request().applicant(), type, time, null, true, true);
+      observeMember(request.request().inviter(), type, time, chat, true, true);
+      observeMember(request.request().operator(), type, time, chat, true, true);
     }
     if (e instanceof NoticeEvent notice && notice.memberChange() != null) {
       var change = notice.memberChange();
@@ -670,11 +705,14 @@ public final class JdbcDirectory implements Directory, ObservationStore {
           chat.scene() == Scene.GROUP
               ? chat
               : new ChatRef(e.bot(), Scene.SYSTEM, chat.guildId(), chat.guildId());
-      observeMember(change.target(), type, time, relation, change.kind() != MemberChange.Kind.LEFT);
+      observeMember(
+          change.target(), type, time, relation, change.kind() != MemberChange.Kind.LEFT,
+          type.equals("GROUP_MEMBER_ROLE_CHANGE"));
+      observeMember(change.inviter(), type, time, relation, true, true);
       if (change.target() == null
           || change.operator() == null
           || !Objects.equals(change.target().identity(), change.operator().identity()))
-        observeMember(change.operator(), type, time, relation, true);
+        observeMember(change.operator(), type, time, relation, true, true);
     }
     if (type.startsWith("GUILD_") && !type.startsWith("GUILD_MEMBER")) {
       String id = text(raw.get("id"));
@@ -707,18 +745,24 @@ public final class JdbcDirectory implements Directory, ObservationStore {
   }
 
   private void observeMember(
-      PlatformMember member, String source, Instant time, ChatRef chat, boolean present) {
+      PlatformMember member,
+      String source,
+      Instant time,
+      ChatRef chat,
+      boolean present,
+      boolean weak) {
     if (member == null || member.identity() == null) return;
     var fields = new LinkedHashMap<String, Object>();
     if (member.username() != null) fields.put("username", member.username());
     if (member.avatar() != null) fields.put("avatar", member.avatar());
     if (member.bot() != null) fields.put("bot", member.bot());
-    if (member.memberRole() != null) fields.put("member_role", member.memberRole());
+    if (member.memberRole() != null && !member.memberRole().isBlank())
+      fields.put("member_role", member.memberRole());
     if (member.memberNickname() != null) fields.put("member_nickname", member.memberNickname());
     if (member.nick() != null) fields.put("nick", member.nick());
     if (!member.roles().isEmpty()) fields.put("roles", member.roles());
     if (member.joinedAt() != null) fields.put("joined_at", member.joinedAt().toString());
-    upsert(member.identity(), fields, source, time, member.unionOpenid(), chat, present);
+    upsert(member.identity(), fields, source, time, member.unionOpenid(), chat, present, weak);
   }
 
   public static void validatePage(int offset, int limit) {

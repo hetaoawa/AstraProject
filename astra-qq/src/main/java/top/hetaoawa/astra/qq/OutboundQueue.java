@@ -2,6 +2,7 @@ package top.hetaoawa.astra.qq;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
 import java.net.URLDecoder;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
@@ -60,10 +61,61 @@ public final class OutboundQueue implements AutoCloseable {
       new ConcurrentHashMap<>();
   private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
   private final AtomicBoolean running = new AtomicBoolean(true);
-  private final ConcurrentMap<String, CompletableFuture<ApiResponse>> results =
-      new ConcurrentHashMap<>();
-  private final ConcurrentMap<String, Job> pending = new ConcurrentHashMap<>();
-  private final Set<String> cancelled = ConcurrentHashMap.newKeySet();
+  private static final int MAX_JOB_BYTES = 16 * 1024 * 1024;
+  private final ConcurrentMap<String, Submission> pending = new ConcurrentHashMap<>();
+
+  static final class PluginCancelled extends CancellationException {
+    final boolean beforeTransmission;
+
+    PluginCancelled(boolean beforeTransmission) {
+      super("Plugin disabled");
+      this.beforeTransmission = beforeTransmission;
+    }
+  }
+
+  static final class Submission {
+    final Job job;
+    final Runnable active;
+    final CompletableFuture<ApiResponse> result = new CompletableFuture<>();
+    private boolean cancelled;
+    private boolean targetStarted;
+    private CompletableFuture<HttpResponse<String>> exchange;
+
+    Submission(Job job, Runnable active) {
+      this.job = job;
+      this.active = active;
+    }
+
+    synchronized void checkActive() {
+      if (cancelled) throw new PluginCancelled(!targetStarted);
+      try {
+        active.run();
+      } catch (IllegalStateException disabled) {
+        throw new PluginCancelled(!targetStarted);
+      }
+    }
+
+    synchronized CompletableFuture<HttpResponse<String>> send(
+        Supplier<CompletableFuture<HttpResponse<String>>> transport, boolean targetRequest) {
+      checkActive();
+      exchange = transport.get();
+      targetStarted |= targetRequest;
+      return exchange;
+    }
+
+    void cancel() {
+      CompletableFuture<HttpResponse<String>> sending;
+      boolean beforeTransmission;
+      synchronized (this) {
+        cancelled = true;
+        sending = exchange;
+        beforeTransmission = !targetStarted;
+      }
+      if (sending != null) sending.cancel(true);
+      result.completeExceptionally(new PluginCancelled(beforeTransmission));
+    }
+  }
+
   private static final int OBSERVED_DEDUP_CAPACITY = 8192;
   private final Map<String, Boolean> observedEvents =
       Collections.synchronizedMap(
@@ -76,6 +128,8 @@ public final class OutboundQueue implements AutoCloseable {
 
   public interface Observer {
     default void before(Job job) {}
+
+    default void starting(Job job) {}
 
     void after(Job job, ApiResponse response, Throwable failure);
   }
@@ -132,8 +186,12 @@ public final class OutboundQueue implements AutoCloseable {
   }
 
   public PlatformApi owned(String owner, BotId bot) {
+    return owned(owner, bot, () -> {});
+  }
+
+  public PlatformApi owned(String owner, BotId bot, Runnable active) {
     var direct = apis.get(bot);
-    return new PlatformApi() {
+    return new QqPlatformWorkflows(bot, direct.acknowledged, active) {
       public Map<String, ApiOperation> operations() {
         return direct.operations();
       }
@@ -155,6 +213,7 @@ public final class OutboundQueue implements AutoCloseable {
       public CompletionStage<ApiResponse> raw(
           String method, String path, Map<String, Object> query, Map<String, Object> body) {
         try {
+          checkActive();
           String mid = QqJson.string(body.get("msg_id"));
           var chat = mid.isBlank() ? null : passiveMessageTarget(bot, method, path);
           if (chat != null) {
@@ -173,9 +232,10 @@ public final class OutboundQueue implements AutoCloseable {
                 query,
                 body,
                 claim(chat, mid, expectedSequence),
-                chat.scene() == Scene.GROUP ? chat : null);
+                chat.scene() == Scene.GROUP ? chat : null,
+                active);
           }
-          return submit(owner, bot, method, path, query, body, null, null, Map.of(), 0);
+          return submit(owner, bot, method, path, query, body, null, null, Map.of(), 0, active);
         } catch (RuntimeException failure) {
           return CompletableFuture.failedFuture(failure);
         }
@@ -183,6 +243,20 @@ public final class OutboundQueue implements AutoCloseable {
 
       public CompletionStage<ApiResponse> uploadPart(
           String url, byte[] bytes, Map<String, String> headers) {
+        return submitPart(url, bytes, headers, 0);
+      }
+
+      @Override
+      public CompletionStage<ApiResponse> uploadPart(
+          String url, byte[] bytes, Map<String, String> headers, Instant deadline) {
+        if (!Instant.now().isBefore(deadline))
+          return CompletableFuture.failedFuture(QqMediaUploads.expired());
+        return submitPart(url, bytes, headers, deadline.toEpochMilli());
+      }
+
+      private CompletionStage<ApiResponse> submitPart(
+          String url, byte[] bytes, Map<String, String> headers, long deadline) {
+        checkActive();
         return submit(
             owner,
             bot,
@@ -193,11 +267,32 @@ public final class OutboundQueue implements AutoCloseable {
             url,
             Base64.getEncoder().encodeToString(bytes),
             headers,
-            0);
+            deadline,
+            active);
+      }
+
+      @Override
+      void checkUploadPartSize(String url, int size, Map<String, String> headers) {
+        var envelope =
+            new Job(
+                "0".repeat(36),
+                bot,
+                owner,
+                "PUT",
+                "",
+                Map.of(),
+                Map.of(),
+                url,
+                "",
+                headers,
+                Map.of(),
+                0);
+        checkPayloadSize(QqJson.write(envelope), 4L * ((size + 2L) / 3));
       }
 
       public CompletionStage<ApiResponse> multipart(
           String method, String path, Map<String, String> fields, Map<String, UploadFile> files) {
+        checkActive();
         return submitFiles(
             owner,
             bot,
@@ -212,9 +307,28 @@ public final class OutboundQueue implements AutoCloseable {
             0,
             false,
             null,
-            false);
+            false,
+            active);
       }
     };
+  }
+
+  CompletionStage<ApiResponse> submitNoticeReply(
+      String owner,
+      ChatRef chat,
+      String path,
+      Map<String, Object> body,
+      long deadline,
+      Runnable active) {
+    if (System.currentTimeMillis() >= deadline)
+      return CompletableFuture.failedFuture(noticeExpired());
+    return submit(
+        owner, chat.bot(), "POST", path, Map.of(), body, null, null, Map.of(), deadline, active);
+  }
+
+  private static PlatformException noticeExpired() {
+    return new PlatformException(
+        "Passive notice reply expired", 0, "NOTICE_REPLY_EXPIRED", "", true, null);
   }
 
   /** Collect before dispatch so messages without a matching plugin handler remain usable. */
@@ -361,7 +475,8 @@ public final class OutboundQueue implements AutoCloseable {
       Map<String, Object> query,
       Map<String, Object> body,
       OutboundStore.Reply reply,
-      ChatRef groupSource) {
+      ChatRef groupSource,
+      Runnable active) {
     if (reply == null)
       return CompletableFuture.failedFuture(
           new PlatformException(
@@ -385,11 +500,12 @@ public final class OutboundQueue implements AutoCloseable {
         reply.expiresAt(),
         true,
         groupSource,
-        false);
+        false,
+        active);
   }
 
   CompletionStage<ApiResponse> submitAutomaticMessage(
-      String owner, ChatRef target, String path, Map<String, Object> body) {
+      String owner, ChatRef target, String path, Map<String, Object> body, Runnable active) {
     var reply = claimLatestReply(target, Set.of());
     return submitFiles(
         owner,
@@ -405,7 +521,8 @@ public final class OutboundQueue implements AutoCloseable {
         reply == null ? 0 : reply.expiresAt(),
         reply != null,
         target,
-        true);
+        true,
+        active);
   }
 
   private static Map<String, Object> messageBody(
@@ -434,9 +551,31 @@ public final class OutboundQueue implements AutoCloseable {
       String bytes,
       Map<String, String> headers,
       long expiresAt) {
+    return submit(
+        owner, bot, method, path, query, body, upload, bytes, headers, expiresAt, () -> {});
+  }
+
+  CompletionStage<ApiResponse> submit(
+      String owner,
+      BotId bot,
+      String method,
+      String path,
+      Map<String, Object> query,
+      Map<String, Object> body,
+      String upload,
+      String bytes,
+      Map<String, String> headers,
+      long expiresAt,
+      Runnable active) {
     return submitFiles(
         owner, bot, method, path, query, body, upload, bytes, headers, Map.of(), expiresAt, false,
-        null, false);
+        null, false, active);
+  }
+
+  private static void checkPayloadSize(String payload, long extraBytes) {
+    if (payload.getBytes(StandardCharsets.UTF_8).length + extraBytes > MAX_JOB_BYTES)
+      throw new IllegalArgumentException(
+          "Outbound request exceeds 16 MiB; upload media in smaller parts");
   }
 
   private CompletionStage<ApiResponse> submitFiles(
@@ -453,9 +592,10 @@ public final class OutboundQueue implements AutoCloseable {
       long expiresAt,
       boolean replyReserved,
       ChatRef replySource,
-      boolean automaticReply) {
+      boolean automaticReply,
+      Runnable active) {
     String id = UUID.randomUUID().toString();
-    var future = new CompletableFuture<ApiResponse>();
+    Submission submission = null;
     try {
       var job =
           new Job(
@@ -475,34 +615,44 @@ public final class OutboundQueue implements AutoCloseable {
               replySource,
               automaticReply);
       String payload = QqJson.write(job);
-      if (payload.length() > 16 * 1024 * 1024)
-        throw new IllegalArgumentException(
-            "Outbound request exceeds 16 MiB; upload media in smaller parts");
+      checkPayloadSize(payload, 0);
+      submission = new Submission(job, active);
+      submission.checkActive();
       store.reserve(id, bot.key(), owner);
+      pending.put(id, submission);
       observer.before(job);
-      results.put(id, future);
-      pending.put(id, job);
-      if (!running.get() || !queue.offer(bot, payload)) {
-        store.finish(id, "REJECTED", "Queue full or unavailable");
-        results.remove(id);
-        pending.remove(id);
-        var error =
-            new PlatformException(
-                "Outbound queue full or unavailable",
-                0,
-                "QUEUE_UNAVAILABLE",
-                "",
-                !queue.backend().equals("redis"),
-                null);
-        observer.after(job, null, error);
-        throw error;
+      submission.checkActive();
+      if (!running.get()) throw queueUnavailable(true);
+      if (!offer(bot, payload)) throw queueUnavailable(!queue.backend().equals("redis"));
+      return submission.result;
+    } catch (Throwable error) {
+      if (submission == null || pending.get(id) != submission)
+        return CompletableFuture.failedFuture(error);
+      try {
+        store.finish(id, "REJECTED", error.toString());
+        observer.after(submission.job, null, error);
+      } catch (RuntimeException bookkeeping) {
+        error.addSuppressed(bookkeeping);
+      } finally {
+        pending.remove(id, submission);
       }
-    } catch (Throwable e) {
-      results.remove(id);
-      pending.remove(id);
-      future.completeExceptionally(e);
+      submission.result.completeExceptionally(error);
+      return submission.result;
     }
-    return future;
+  }
+
+  private static PlatformException queueUnavailable(boolean outcomeKnown) {
+    return new PlatformException(
+        "Outbound queue full or unavailable", 0, "QUEUE_UNAVAILABLE", "", outcomeKnown, null);
+  }
+
+  private boolean offer(BotId bot, String payload) {
+    try {
+      return queue.offer(bot, payload);
+    } catch (RuntimeException failure) {
+      throw new PlatformException(
+          "Outbound queue submission outcome unknown", 0, "QUEUE_UNAVAILABLE", "", false, failure);
+    }
   }
 
   private void consume(BotId bot) {
@@ -566,17 +716,39 @@ public final class OutboundQueue implements AutoCloseable {
     ApiResponse response = null;
     Throwable error = null;
     var generation = new AtomicLong();
+    var submission = pending.get(job.id());
     try {
-      while (running.get() && !queue.healthy()) Thread.sleep(250);
+      while (running.get() && !queue.healthy()) {
+        checkPending(submission);
+        Thread.sleep(250);
+      }
       var rejected = new HashSet<String>();
-      if (job.automaticReply() && !job.replyReserved()) job = selectReply(job, rejected);
+      if (job.automaticReply() && !job.replyReserved())
+        job = selectReply(job, rejected, submission);
       while (true) {
         try {
-          response = transmit(job, generation);
+          response = transmit(job, generation, submission);
           break;
         } catch (PlatformException failure) {
+          if (job.expiresAt() > 0 && job.body().containsKey("event_id")) {
+            String message =
+                switch (failure.code()) {
+                  case "40034025" -> "QQ rejected the passive notice event ID as invalid";
+                  case "40034026" -> "QQ rejected the passive notice event ID as expired";
+                  default -> null;
+                };
+            if (message != null)
+              throw new PlatformException(
+                  message,
+                  failure.status(),
+                  failure.code(),
+                  failure.traceId(),
+                  failure.outcomeKnown(),
+                  failure,
+                  failure.headers());
+          }
           if (!job.automaticReply() || !job.replyReserved()) throw failure;
-          checkPending(job);
+          checkPending(submission);
           if (qqRejectedReply(failure)) {
             if (!store.retryRejectedReply(
                 job.id(),
@@ -589,7 +761,7 @@ public final class OutboundQueue implements AutoCloseable {
           } else if (failure.status() != 0
               || !("REPLY_EXPIRED".equals(failure.code())
                   || "REPLY_UNAVAILABLE".equals(failure.code()))) throw failure;
-          job = selectReply(job, rejected);
+          job = selectReply(job, rejected, submission);
           generation.set(0);
         }
       }
@@ -624,17 +796,15 @@ public final class OutboundQueue implements AutoCloseable {
         Thread.sleep(1000);
       }
     }
-    var future = results.remove(job.id());
-    pending.remove(job.id());
-    cancelled.remove(job.id());
-    if (future != null) {
-      if (error == null) future.complete(response);
-      else future.completeExceptionally(error);
+    if (submission != null) {
+      pending.remove(job.id(), submission);
+      if (error == null) submission.result.complete(response);
+      else submission.result.completeExceptionally(error);
     }
   }
 
-  private Job selectReply(Job job, Set<String> rejected) {
-    checkPending(job);
+  private Job selectReply(Job job, Set<String> rejected, Submission submission) {
+    checkPending(submission);
     var reply = claimLatestReply(job.replySource(), rejected);
     return new Job(
         job.id(),
@@ -667,9 +837,9 @@ public final class OutboundQueue implements AutoCloseable {
         : null;
   }
 
-  private void checkPending(Job job) {
+  private void checkPending(Submission submission) {
     if (!running.get()) throw new CancellationException("Runtime stopped");
-    if (cancelled.contains(job.id())) throw new CancellationException("Plugin disabled");
+    if (submission != null) submission.checkActive();
   }
 
   private static PlatformException notReplayed() {
@@ -682,7 +852,8 @@ public final class OutboundQueue implements AutoCloseable {
         null);
   }
 
-  private ApiResponse transmit(Job job, AtomicLong generation) throws Exception {
+  private ApiResponse transmit(Job job, AtomicLong generation, Submission submission)
+      throws Exception {
     var group = groupReply(job);
     var reply =
         group == null
@@ -691,13 +862,16 @@ public final class OutboundQueue implements AutoCloseable {
                 QqJson.string(job.body().get("msg_id")),
                 (int) QqJson.number(job.body().get("msg_seq"), 0),
                 job.expiresAt());
-    OutboundLimits.Guard before =
-        new OutboundLimits.Guard() {
+    var before =
+        new DirectQqApi.QueuedTransmission() {
           public void check() {
-            checkPending(job);
-            if (job.expiresAt() > 0 && System.currentTimeMillis() >= job.expiresAt())
+            checkPending(submission);
+            if (job.expiresAt() > 0 && System.currentTimeMillis() >= job.expiresAt()) {
+              if (job.uploadUrl() != null) throw QqMediaUploads.expired();
+              if (job.body().containsKey("event_id")) throw noticeExpired();
               throw new PlatformException(
                   "Passive reply expired before transmission", 0, "REPLY_EXPIRED", "", true, null);
+            }
           }
 
           public boolean ready() {
@@ -712,6 +886,13 @@ public final class OutboundQueue implements AutoCloseable {
             if (!job.automaticReply() || !job.replyReserved()) return;
             check();
             if (group != null) store.checkGroupReply(group, reply, System.currentTimeMillis());
+          }
+
+          public CompletableFuture<HttpResponse<String>> send(
+              Supplier<CompletableFuture<HttpResponse<String>>> transport, boolean targetRequest) {
+            check();
+            if (targetRequest) observer.starting(job);
+            return submission == null ? transport.get() : submission.send(transport, targetRequest);
           }
 
           public void run() {
@@ -747,16 +928,12 @@ public final class OutboundQueue implements AutoCloseable {
   }
 
   public void cancel(String owner, BotId bot) {
-    store.cancel(bot.key(), owner);
     pending.forEach(
-        (id, job) -> {
-          if (job.owner().equals(owner) && job.bot().equals(bot)) {
-            cancelled.add(id);
-            var f = results.remove(id);
-            pending.remove(id);
-            if (f != null) f.completeExceptionally(new CancellationException("Plugin disabled"));
-          }
+        (id, submission) -> {
+          var job = submission.job;
+          if (job.owner().equals(owner) && job.bot().equals(bot)) submission.cancel();
         });
+    store.cancel(bot.key(), owner);
   }
 
   public String backend() {
@@ -775,13 +952,14 @@ public final class OutboundQueue implements AutoCloseable {
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
     }
-    results
+    pending
         .values()
-        .forEach(f -> f.completeExceptionally(new CancellationException("Runtime stopped")));
-    results.clear();
+        .forEach(
+            submission ->
+                submission.result.completeExceptionally(
+                    new CancellationException("Runtime stopped")));
     pending.clear();
     lanes.clear();
-    cancelled.clear();
     queue.close();
   }
 }

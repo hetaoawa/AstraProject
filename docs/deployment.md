@@ -60,6 +60,10 @@ https://你的域名/qq/webhook/{environment}/{appId}
 
 运行中的 Redis 故障会暂停处理，恢复后继续。Redis 数据被清除，或使用内存队列的进程退出时，尚未完成的队列任务可能丢失，框架无法补回。详细恢复规则见 [队列与恢复](architecture.md#队列与恢复)。
 
+### 2026-12-11 群能力升级
+
+自定义网关 intents 需包含 `GROUP_AND_C2C_EVENT`（`1 << 25`）才能接收四种群设置与角色通知，默认掩码已包含该位。公告查询返回 `11253` 时请检查应用接口权限。此次更新沿用现有资料和关系 JSON，无需数据库迁移。旧版消费者无法识别新通知类型，回滚前请先用新版消费完含新载荷的持久化队列。
+
 ## 配置参考
 
 以下是内置默认值，完整配置见 [application.example.yml](../config/application.example.yml)。配置示例中的 `astra.console` 为 `true`，内置默认值为 `false`。

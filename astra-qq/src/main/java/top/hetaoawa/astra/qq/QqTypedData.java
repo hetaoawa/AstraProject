@@ -31,9 +31,11 @@ final class QqTypedData {
   private static Object value(Type type, Object value) {
     if (type instanceof ParameterizedType p && p.getRawType() == List.class) {
       if (!(value instanceof List<?> list)) return List.of();
-      return list.stream().map(v -> value(p.getActualTypeArguments()[0], v)).toList();
+      Type item = p.getActualTypeArguments()[0];
+      return list.stream().map(v -> value(item, v)).filter(Objects::nonNull).toList();
     }
     if (value == null) return null;
+    if (type == Boolean.class) return value instanceof Boolean ? value : null;
     if (type == String.class) return QqJson.string(value);
     if (type == Integer.class || type == Long.class) {
       try {

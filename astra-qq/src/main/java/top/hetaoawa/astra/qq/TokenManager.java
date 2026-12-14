@@ -22,7 +22,13 @@ public final class TokenManager {
     this.limits = limits;
   }
 
-  public synchronized String token() {
+  public String token() {
+    return token(null);
+  }
+
+  synchronized String token(DirectQqApi.QueuedTransmission guard) {
+    Runnable check = guard == null ? () -> {} : guard::check;
+    check.run();
     if (token != null && Instant.now().isBefore(refreshAt)) return token;
     var request =
         HttpRequest.newBuilder(bot.apiBase().resolve("/app/getAppAccessToken"))
@@ -35,8 +41,8 @@ public final class TokenManager {
     try (var permit =
         limits == null
             ? (OutboundLimits.Permit) () -> {}
-            : limits.acquire("POST", "/app/getAppAccessToken", Map.of(), false, () -> {})) {
-      var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            : limits.acquire("POST", "/app/getAppAccessToken", Map.of(), false, check)) {
+      var response = DirectQqApi.send(client, request, guard, false);
       var data = QqJson.map(response.body());
       if (limits != null)
         limits.feedback(

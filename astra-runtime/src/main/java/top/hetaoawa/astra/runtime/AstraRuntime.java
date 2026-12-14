@@ -39,6 +39,7 @@ public final class AstraRuntime implements DisposableBean {
   private QueueFactory.Pair queues;
   private EventQueue inbound;
   private OutboundQueue outbound;
+  private ApiObservations apiObservations;
   private EventPump pump;
   private SessionManager sessions;
   private TaskManager tasks;
@@ -129,7 +130,7 @@ public final class AstraRuntime implements DisposableBean {
           apis.put(id, new DirectQqApi(credentials(id), apiRoutes, limits));
           services.put(id, new ServiceRegistry());
         });
-    var observer = new ApiObservations(directory, history);
+    apiObservations = new ApiObservations(directory, history);
     var replyAdmins = new HashMap<BotId, String>();
     bots.forEach((bot, options) -> replyAdmins.put(bot, options.adminOpenid()));
     outbound =
@@ -137,7 +138,7 @@ public final class AstraRuntime implements DisposableBean {
             queues.outbound(),
             outboundStore,
             apis,
-            observer,
+            apiObservations,
             replyAdmins,
             (user, union) ->
                 bots.get(user.bot()).unionEnabled()
@@ -145,6 +146,11 @@ public final class AstraRuntime implements DisposableBean {
                         .find(user)
                         .map(profile -> union.equals(profile.fields().get("union_openid")))
                         .orElse(false));
+    services.forEach(
+        (bot, registry) -> {
+          var api = outbound.owned("astra:bot-state", bot);
+          registry.register(BotSelf.class, apiObservations.botSelf(bot, api));
+        });
     groupDirectory = new GroupDirectory(directory, outbound, List.copyOf(bots.keySet()));
     registry = new HandlerRegistry();
     sessions = new SessionManager();
@@ -163,7 +169,8 @@ public final class AstraRuntime implements DisposableBean {
                 services.get(bot),
                 config.plugins().configuration().getOrDefault(owner, Map.of()),
                 archive,
-                routes);
+                routes,
+                apiObservations);
     Path pluginPath = Path.of(config.plugins().directory());
     Files.createDirectories(pluginPath);
     plugins =
@@ -187,6 +194,7 @@ public final class AstraRuntime implements DisposableBean {
                 throw new IllegalStateException("Runtime database lease lost; restart required");
               directory.observe(event);
               outbound.observe(event);
+              apiObservations.observe(event);
               apis.get(event.data().bot()).limits().observe(event);
               history.observe(event);
               groupDirectory.observe(event);
@@ -257,9 +265,17 @@ public final class AstraRuntime implements DisposableBean {
     return Optional.ofNullable(bots.get(id));
   }
 
+  public BotSelf botSelf(BotId id) {
+    var registry = services.get(id);
+    if (registry == null) throw new IllegalArgumentException("Unknown bot");
+    return registry.find(BotSelf.class).orElseThrow();
+  }
+
   public boolean receive(Event event) {
     if (stopped.get() || lease == null || !lease.valid() || pump == null) return false;
+    event = QqEventCodec.normalizeInteraction(event);
     outbound.observe(event);
+    apiObservations.observeReady(event);
     return pump.accept(event);
   }
 
@@ -280,7 +296,7 @@ public final class AstraRuntime implements DisposableBean {
       envelope = Map.of("t", "MALFORMED_PACKET");
     }
     try {
-      event = codec.normalize(bot, envelope);
+      event = normalize(bot, envelope);
     } catch (RuntimeException error) {
       var raw = new LinkedHashMap<>(envelope);
       raw.put("normalization_error", error.getClass().getSimpleName() + ": " + error.getMessage());

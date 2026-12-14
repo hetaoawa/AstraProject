@@ -27,6 +27,8 @@ public final class QqEndpoints {
       "v2_groups_group_openid_bot_state.get";
   public static final String V2_GROUPS_GROUP_OPENID_FILES_POST =
       "v2_groups_group_openid_files.post";
+  public static final String V2_GROUPS_GROUP_OPENID_ANNOUNCES_GET =
+      "v2_groups_group_openid_announces.get";
   public static final String V2_GROUPS_GROUP_OPENID_INFO_GET = "v2_groups_group_openid_info.get";
   public static final String V2_GROUPS_GROUP_OPENID_JOIN_REQUEST_LIST_GET =
       "v2_groups_group_openid_join_request_list.get";

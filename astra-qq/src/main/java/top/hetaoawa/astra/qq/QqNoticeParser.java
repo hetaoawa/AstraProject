@@ -1,9 +1,11 @@
 package top.hetaoawa.astra.qq;
 
 import java.util.Map;
-import top.hetaoawa.astra.api.NoticePayload;
+import top.hetaoawa.astra.api.*;
 
-final class QqNoticeParser {
+public final class QqNoticeParser {
+  private QqNoticeParser() {}
+
   static NoticePayload parse(String type, Map<String, Object> raw) {
     Class<? extends NoticePayload> model =
         switch (type) {
@@ -13,6 +15,10 @@ final class QqNoticeParser {
           case "C2C_MSG_RECEIVE", "C2C_MSG_REJECT" -> NoticePayload.C2cPermission.class;
           case "GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "GROUP_MSG_RECEIVE", "GROUP_MSG_REJECT" ->
               NoticePayload.GroupBotState.class;
+          case "GROUP_BOT_PROACTIVE_MSG_CHANGE" -> NoticePayload.GroupBotProactiveMsgChange.class;
+          case "GROUP_BOT_RECV_SCOPE_CHANGE" -> NoticePayload.GroupBotRecvScopeChange.class;
+          case "GROUP_BOT_PERMISSION_CHANGE" -> NoticePayload.GroupBotPermissionChange.class;
+          case "GROUP_MEMBER_ROLE_CHANGE" -> NoticePayload.GroupMemberRoleChange.class;
           case "INTERACTION_CREATE" -> NoticePayload.Interaction.class;
           case "SUBSCRIBE_MESSAGE_STATUS" -> NoticePayload.Subscription.class;
           case "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE" -> NoticePayload.Reaction.class;

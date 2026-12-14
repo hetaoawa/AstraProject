@@ -6,36 +6,41 @@ import top.hetaoawa.astra.api.*;
 
 final class QqMemberEvents {
   static GroupJoinRequest request(BotId bot, Map<String, Object> raw) {
-    var applicant = QqMessageParser.member(bot, Scene.GROUP, raw, Map.of());
-    String inviter = string(raw, "invited_by");
-    var auto = QqJson.object(raw.get("auto_approved"));
-    return new GroupJoinRequest(
-        string(raw, "group_openid"),
-        string(raw, "join_request_id"),
-        string(raw, "risk_tips"),
-        string(raw, "union_openid"),
-        string(raw, "member_openid"),
-        string(raw, "username"),
-        time(raw.get("apply_at")),
-        string(raw, "apply_source"),
-        inviter,
-        bool(raw.get("bot")),
-        verification(raw.get("verify_info")),
-        auto.isEmpty()
-            ? null
-            : new GroupJoinRequest.AutoApproved(string(auto, "strategy_id"), auto),
-        applicant,
-        member(bot, Scene.GROUP, inviter),
-        operator(bot, Scene.GROUP, raw),
-        raw);
+    return GroupJoinRequest.from(bot, null, raw);
   }
 
   static MemberChange change(
       BotId bot, Scene scene, String type, Map<String, Object> raw, Instant timestamp) {
+    if (type.equals("GROUP_MEMBER_ROLE_CHANGE")) {
+      // This notice identifies both parties exclusively by their group member openids.
+      var target = new LinkedHashMap<String, Object>();
+      target.put("member_openid", raw.get("member_openid"));
+      target.put("member_role", raw.get("member_role"));
+      return new MemberChange(
+          MemberChange.Kind.UPDATED,
+          string(raw, "group_openid"),
+          null,
+          null,
+          timestamp,
+          raw.get("member_openid") instanceof String id && !id.isBlank()
+              ? QqMessageParser.member(bot, Scene.GROUP, target, Map.of())
+              : null,
+          member(bot, Scene.GROUP, string(raw, "op_member_openid")),
+          null,
+          null,
+          null,
+          raw,
+          null);
+    }
     var user = QqJson.object(raw.get("user"));
-    var target =
-        QqMessageParser.member(
-            bot, scene, scene == Scene.GROUP ? raw : user, scene == Scene.GROUP ? Map.of() : raw);
+    if (scene == Scene.GROUP) {
+      user = new LinkedHashMap<>(user);
+      user.putAll(raw);
+      if (QqJson.string(user.get("member_openid")).isBlank()
+          && !QqJson.string(raw.get("group_member_openid")).isBlank())
+        user.put("member_openid", raw.get("group_member_openid"));
+    }
+    var target = QqMessageParser.member(bot, scene, user, raw);
     return new MemberChange(
         type.endsWith("ADD")
             ? MemberChange.Kind.JOINED
@@ -49,7 +54,10 @@ final class QqMemberEvents {
         string(raw, "join_request_id"),
         verification(raw.get("verify_info")),
         string(raw, "union_group_openid"),
-        raw);
+        raw,
+        "invited".equals(string(raw, "apply_source"))
+            ? member(bot, scene, string(raw, "invited_by"))
+            : null);
   }
 
   private static PlatformMember operator(BotId bot, Scene scene, Map<String, Object> raw) {
@@ -82,15 +90,4 @@ final class QqMemberEvents {
     return raw.get(field) == null ? null : QqJson.string(raw.get(field));
   }
 
-  private static Boolean bool(Object value) {
-    return value instanceof Boolean b ? b : null;
-  }
-
-  private static Instant time(Object value) {
-    try {
-      return OffsetDateTime.parse(QqJson.string(value)).toInstant();
-    } catch (Exception e) {
-      return null;
-    }
-  }
 }

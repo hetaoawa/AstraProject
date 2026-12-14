@@ -1,6 +1,8 @@
 package top.hetaoawa.astra.api;
 
+import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 public interface PlatformApi {
@@ -41,4 +43,60 @@ public interface PlatformApi {
 
   CompletionStage<ApiResponse> uploadPart(
       String uploadUrl, byte[] bytes, Map<String, String> headers);
+
+  /** Uploads a binary part with an absolute deadline, including time spent waiting in a queue. */
+  default CompletionStage<ApiResponse> uploadPart(
+      String url, byte[] bytes, Map<String, String> headers, java.time.Instant deadline) {
+    if (!java.time.Instant.now().isBefore(deadline))
+      return CompletableFuture.failedFuture(new IllegalStateException("Upload URL expired"));
+    return uploadPart(url, bytes, headers);
+  }
+
+  /** Acknowledges the interaction using the plugin's response code. */
+  default CompletionStage<InteractionAckResult> ackInteraction(
+      NoticeEvent event, InteractionAckResult.Code code) {
+    return CompletableFuture.failedFuture(
+        new UnsupportedOperationException("Interaction ACK unavailable"));
+  }
+
+  /** Downloads a QQ attachment anonymously, preferring the WAV variant when available. */
+  default CompletionStage<InboundMediaResult> downloadInbound(
+      InboundAttachment attachment, int maxBytes) {
+    return downloadInbound(attachment, true, maxBytes, Duration.ofSeconds(15));
+  }
+
+  default CompletionStage<InboundMediaResult> downloadInbound(
+      InboundAttachment attachment, boolean preferWav, int maxBytes, Duration timeout) {
+    return CompletableFuture.failedFuture(
+        new UnsupportedOperationException("Inbound media unavailable"));
+  }
+
+  /** Uploads bytes as a reusable Markdown image. */
+  default CompletionStage<MediaImageResult> uploadMarkdownImage(
+      String filename, String contentType, byte[] bytes) {
+    return CompletableFuture.failedFuture(
+        new UnsupportedOperationException("Markdown upload unavailable"));
+  }
+
+  /** Uploads media for later use with {@link MessagePayload.Media} in the given chat. */
+  default CompletionStage<MediaUploadResult> uploadMedia(
+      ChatRef target, MediaUploadResult.Type type, String filename, byte[] bytes) {
+    return CompletableFuture.failedFuture(
+        new UnsupportedOperationException("Media upload unavailable"));
+  }
+
+  default CompletionStage<MediaUploadResult> uploadMedia(
+      ChatRef target, MediaUploadResult.Type type, java.net.URI url) {
+    return CompletableFuture.failedFuture(
+        new UnsupportedOperationException("Media upload unavailable"));
+  }
+
+  default CompletionStage<MediaUploadResult> uploadVoice(
+      ChatRef target, String filename, byte[] bytes) {
+    return uploadMedia(target, MediaUploadResult.Type.VOICE, filename, bytes);
+  }
+
+  default CompletionStage<MediaUploadResult> uploadVoice(ChatRef target, java.net.URI url) {
+    return uploadMedia(target, MediaUploadResult.Type.VOICE, url);
+  }
 }

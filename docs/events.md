@@ -8,6 +8,19 @@
 
 `NoticeEvent.memberChange()` 返回加入、离开或更新的目标成员，以及已知操作人、申请和验证字段。平台没有提供操作人时，该字段保持未知。入群申请只补充申请人资料，不登记为已加入成员。
 
+## 群设置与角色通知
+
+以下事件使用 `GROUP_AND_C2C_EVENT`。通过 `NoticeEvent.details()` 读取对应的 `NoticePayload`，时间戳单位为 Unix 秒。前三类的 actor 为操作者，`botOpenid()` 标识群内机器人。
+
+| 平台事件 | 类型 | 关键字段 |
+| --- | --- | --- |
+| `GROUP_BOT_PROACTIVE_MSG_CHANGE` | `GroupBotProactiveMsgChange` | `allowProactiveMsg`、`previousAllowProactiveMsg` |
+| `GROUP_BOT_RECV_SCOPE_CHANGE` | `GroupBotRecvScopeChange` | `recvMsgSetting`、`previousRecvMsgSetting` |
+| `GROUP_BOT_PERMISSION_CHANGE` | `GroupBotPermissionChange` | `changes` 中每项的 `permission` 和 `enabled` |
+| `GROUP_MEMBER_ROLE_CHANGE` | `GroupMemberRoleChange` | `memberRole`、`previousMemberRole`、`adminPermissions` |
+
+角色通知同时提供 `memberChange()`，类型为 `UPDATED`，目标和操作人分别取自 `member_openid`、`op_member_openid`。目录只更新成员关系中的非空角色，已离群成员保持离群。前三类通知和机器人自身角色变更使该群的机器人状态缓存失效，禁言快照保留。旧队列重放从原始字段补齐载荷，保留事件键、时间和 actor。
+
 ## 事件类型
 
 | 事件类别 | 类型化入口 |

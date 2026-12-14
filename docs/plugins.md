@@ -89,7 +89,9 @@ String name = latest.map(p -> (String) p.fields().get("name")).orElse("");
 
 自动刷新失败时保留旧资料并继续分发消息，5 分钟内不再自动重试该群；强制刷新不受此间隔限制。接口权限不足时，群名称仍可能缺失。这一接口获取的是群名称，不是成员在群内的昵称。
 
-群接口返回已解散群的错误（`code: 11255`、`err_code: 40011028`）时，框架按 `err_code` 识别，将该群从资料查找、分页搜索、union 关联、成员和关系查询中排除，并停止自动刷新。此时 `find(identity, true)` 返回空结果。数据库只保留持久失效标记，清除群资料、成员关系和 union 关联，重启或迟到事件不会恢复该群。已有消息历史、事件归档和插件 metadata 保留。
+群资料的 `Profile.fields()` 分别保存群主的 `owner_openid` 和 `owner_union_openid`。每次成功刷新都会移除本次缺失的群主标识。群关联只使用 `union_group_openid`。
+
+仅当 `GET /v2/groups/{group_openid}/info` 返回已解散群的错误（`code: 11255`、`err_code: 40011028`）时，框架按 `err_code` 识别，将该群从资料查找、分页搜索、union 关联、成员和关系查询中排除，并停止自动刷新。此时 `find(identity, true)` 返回空结果。数据库只保留持久失效标记，清除群资料、成员关系和 union 关联，重启或迟到事件不会恢复该群。已有消息历史、事件归档和插件 metadata 保留。
 
 分片上传依次调用 `upload_prepare`、`uploadPart`、`upload_part_finish`。框架不根据平台 `upload_config` 自动重试分片。队列请求最大为 16 MiB，包含 Base64 编码开销，大文件应分片上传。
 

@@ -25,6 +25,35 @@ public record MessageContent(
     embeds = embeds == null ? List.of() : List.copyOf(embeds);
   }
 
+  boolean hasCompleteDisplay() {
+    if (reference != null)
+      return reference.replyText() != null && hasCompleteElements(reference.elements);
+    if (merged != null)
+      return merged.formatted() == null
+          ? hasCompleteElements(merged.elements)
+          : merged.formatted().complete();
+    return parallel != null && hasCompleteElements(parallel.msgNodes());
+  }
+
+  private static boolean hasCompleteElements(List<Element> elements) {
+    return !elements.isEmpty() && elements.stream().allMatch(Element::hasCompleteDisplay);
+  }
+
+  public enum SenderEvidenceKind {
+    SCENE_OPENID,
+    STRUCTURED_DISPLAY,
+    TEXT_DISPLAY,
+    UNKNOWN
+  }
+
+  /** Identity is populated for explicit scene OpenIDs. A display name may accompany any author. */
+  public record SenderEvidence(SenderEvidenceKind kind, Identity identity, String displayName) {}
+
+  private static String displayName(String... names) {
+    for (String name : names) if (name != null && !name.isBlank()) return name;
+    return null;
+  }
+
   public record Metadata(
       String groupId,
       String groupOpenid,
@@ -201,6 +230,34 @@ public record MessageContent(
       elements = List.copyOf(elements);
     }
 
+    /** Uses only author fields supplied for this node. */
+    public SenderEvidence senderEvidence() {
+      if (author == null) return new SenderEvidence(SenderEvidenceKind.UNKNOWN, null, null);
+      String name = displayName(author.memberNickname(), author.nick(), author.username());
+      Identity identity = author.identity();
+      if (identity != null
+          && (identity.kind().equals("member_openid") || identity.kind().equals("user_openid"))
+          && identity.value().equals(author.raw().get(identity.kind())))
+        return new SenderEvidence(SenderEvidenceKind.SCENE_OPENID, identity, name);
+      return new SenderEvidence(
+          name != null || displayName(author.avatar()) != null
+              ? SenderEvidenceKind.STRUCTURED_DISPLAY
+              : SenderEvidenceKind.UNKNOWN,
+          null,
+          name);
+    }
+
+    private boolean hasCompleteDisplay() {
+      if (formatted != null) return formatted.complete();
+      if (!elements.isEmpty()) return hasCompleteElements(elements);
+      if (messageType != null && (messageType == 101 || messageType == 102 || messageType == 103))
+        return false;
+      return (content != null && !content.isEmpty())
+          || !attachments.isEmpty()
+          || ark != null
+          || (raw != null && raw.get("content") instanceof String);
+    }
+
     public String displayText() {
       if (formatted != null) return formatted.displayText();
       String text = content == null ? "" : content;
@@ -362,6 +419,12 @@ public record MessageContent(
       this(
           ordinal, content, senderName, messageTypeLabel, mergedRecord, related, List.of(), original,
           complete);
+    }
+
+    public SenderEvidence senderEvidence() {
+      String name = displayName(senderName);
+      return new SenderEvidence(
+          name == null ? SenderEvidenceKind.UNKNOWN : SenderEvidenceKind.TEXT_DISPLAY, null, name);
     }
 
     public String displayText() {

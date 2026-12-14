@@ -2,9 +2,9 @@
 
 本页按 2026-11-21 的源码、内置配置和配置示例整理。表中的数值是框架采用的规则；部署机器人的实际权限、后台额度和外部配置需要另行确认。
 
-`qq/rate-limits.tsv` 包含 98 个操作 ID：48 项设置固定接口频率，50 项没有固定 QPS 或 QPM。两项禁言操作共用同一 HTTP 路由，共有 97 个不同的方法和路径模板。各接口的官方文档链接见 [逐接口规则清单](#逐接口规则清单)，协议验证范围见 [QQ 协议接口覆盖](protocol-coverage.md)。
+`qq/rate-limits.tsv` 包含 99 个操作 ID：49 项设置固定接口频率，50 项没有固定 QPS 或 QPM。两项禁言操作共用同一 HTTP 路由，共有 98 个不同的方法和路径模板。各接口的官方文档链接见 [逐接口规则清单](#逐接口规则清单)，协议验证范围见 [QQ 协议接口覆盖](protocol-coverage.md)。
 
-`PlatformApi.call`、`raw`、`multipart` 和 `Messaging` 共用路由识别与限额服务，`raw` 调用已知路由时仍适用这些规则。凭证获取和预签名 COS 上传单独处理，不计入这 98 个操作 ID。
+`PlatformApi.call`、`raw`、`multipart` 和 `Messaging` 共用路由识别与限额服务，`raw` 调用已知路由时仍适用这些规则。凭证获取和预签名 COS 上传单独处理，不计入这 99 个操作 ID。
 
 ## 默认配置
 
@@ -31,9 +31,10 @@
 | --- | ---: | --- |
 | 100 次/秒 | 2 | 群聊发送、单聊发送 |
 | 50 次/秒 | 13 | 子频道删/查/改/创建及列表，频道详情，当前 机器人信息及频道列表，交互回执，分享链接，群/单聊媒体上传，单聊流式发送 |
+| 30 次/秒 | 2 | 群基本信息、群公告列表，各自独立计数，突发额度为 0 |
 | 10 次/秒 | 7 | 用户基本信息查询，群/单聊分片上传准备与完成，群/单聊撤回 |
 | 60 次/分钟 | 11 | 入群审批，群黑名单添加，群成员列表，禁言设置，入群策略列表/创建/删除/修改/执行/白名单，指令面板目标设置 |
-| 30 次/分钟 | 10 | 批量移出群成员，群 bot 状态，群资料，入群申请列表，群黑名单查询，单个群成员资料，禁言设置查询，菜单查询，指令面板列表/详情 |
+| 30 次/分钟 | 9 | 批量移出群成员，群 bot 状态，入群申请列表，群黑名单查询，单个群成员资料，禁言设置查询，菜单查询，指令面板列表/详情 |
 | 10 次/分钟 | 3 | 指令面板创建/修改/删除 |
 | 5 次/分钟 | 1 | 菜单设置 |
 | 令牌桶补充 2 次/分钟、容量 10；另有 10 次/分钟窗口 | 1 | `GET /gateway` |
@@ -136,7 +137,7 @@ HTTP 429 或上述业务码会暂停当前 bot 环境中对应操作的后续调
 
 `operation: "*"` 包含 OpenAPI、未知通用调用和实际凭证获取，不包含预签名 COS PUT。COS 上传可单独设置 `operation: upload_part`。
 
-认证状态、HTTP 并发、时区、冷却、额外预算和出站队列容量可配置。48 项接口频率来自资源表，其他固定业务额度来自代码，当前没有逐项覆盖内置上限的 YAML 配置。
+认证状态、HTTP 并发、时区、冷却、额外预算和出站队列容量可配置。49 项接口频率来自资源表，其他固定业务额度来自代码，当前没有逐项覆盖内置上限的 YAML 配置。
 
 ## 执行、计数与恢复
 
@@ -195,7 +196,8 @@ HTTP 429 或上述业务码会暂停当前 bot 环境中对应操作的后续调
 | `v2_groups_group_openid_batch_remove_members.post` | `POST /v2/groups/{group_openid}/batch_remove_members` | 30/分钟 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_batch_remove_members.post.html) |
 | `v2_groups_group_openid_bot_state.get` | `GET /v2/groups/{group_openid}/bot_state` | 30/分钟 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html) |
 | `v2_groups_group_openid_files.post` | `POST /v2/groups/{group_openid}/files` | 50/秒 | srv_send_msg=true时叠加对应消息预算 | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_files.post.html) |
-| `v2_groups_group_openid_info.get` | `GET /v2/groups/{group_openid}/info` | 30/分钟 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_info.get.html) |
+| `v2_groups_group_openid_announces.get` | `GET /v2/groups/{group_openid}/announces` | 30/秒 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_announces.get.html) |
+| `v2_groups_group_openid_info.get` | `GET /v2/groups/{group_openid}/info` | 30/秒 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_info.get.html) |
 | `v2_groups_group_openid_join_request_list.get` | `GET /v2/groups/{group_openid}/join_request_list` | 30/分钟 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_join_request_list.get.html) |
 | `v2_groups_group_openid_member_blacklist.post` | `POST /v2/groups/{group_openid}/member_blacklist` | 60/分钟 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_member_blacklist.post.html) |
 | `v2_groups_group_openid_member_blacklist.get` | `GET /v2/groups/{group_openid}/member_blacklist` | 30/分钟 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_member_blacklist.get.html) |

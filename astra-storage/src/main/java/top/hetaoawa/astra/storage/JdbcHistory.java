@@ -2,6 +2,8 @@ package top.hetaoawa.astra.storage;
 
 import java.time.*;
 import java.util.*;
+import java.util.function.Consumer;
+import org.springframework.transaction.TransactionStatus;
 import top.hetaoawa.astra.api.*;
 import top.hetaoawa.astra.core.*;
 
@@ -20,6 +22,7 @@ public final class JdbcHistory implements History, ObservationStore {
   private final JdbcDatabase db;
   private final boolean enabled;
   private final EventCodec codec;
+  private final Object[] messageLocks = new Object[64];
   private volatile long lastOrphanIndexSweepMillis;
 
   public JdbcHistory(JdbcDatabase db, boolean enabled) {
@@ -30,6 +33,14 @@ public final class JdbcHistory implements History, ObservationStore {
     this.db = db;
     this.enabled = enabled;
     this.codec = codec;
+    Arrays.setAll(messageLocks, i -> new Object());
+  }
+
+  private void writeMessage(ChatRef chat, String messageId, Consumer<TransactionStatus> write) {
+    int stripe = Math.floorMod(Objects.hash(chat.key(), messageId), messageLocks.length);
+    synchronized (messageLocks[stripe]) {
+      db.transaction.executeWithoutResult(write);
+    }
   }
 
   public boolean enabled() {
@@ -87,7 +98,8 @@ public final class JdbcHistory implements History, ObservationStore {
         .jdbc
         .query(
             "SELECT h.* FROM astra_history h JOIN astra_message_indexes i ON"
-                + " h.record_key=i.record_key WHERE i.chat_key=? AND i.index_hash=? ORDER BY"
+                + " h.record_key=i.record_key AND h.chat_key=i.chat_key"
+                + " WHERE i.chat_key=? AND i.index_hash=? ORDER BY"
                 + " h.occurred_at DESC,h.record_key DESC LIMIT 1",
             (r, n) -> record(r),
             chat.key(),
@@ -220,7 +232,8 @@ public final class JdbcHistory implements History, ObservationStore {
     String actorJson = e.actor() == null ? null : JsonSupport.write(e.actor());
     long occurredAt = e.data().occurredAt().toEpochMilli();
     String state = outgoing ? "SENT" : "RECEIVED";
-    db.transaction.executeWithoutResult(
+    writeMessage(
+        e.chat(), m.id(),
         tx -> {
           var matches =
               db.jdbc.query(
@@ -331,6 +344,12 @@ public final class JdbcHistory implements History, ObservationStore {
     if (enabled) markRecall(chat, messageId, "", time, eventKey, true);
   }
 
+  /** Records an already-recalled API outcome without a recall timestamp. */
+  public void observeAlreadyRecalled(ChatRef chat, String messageId) {
+    if (enabled)
+      markRecall(chat, messageId, "", null, Keys.join("api-recalled", chat.key(), messageId), true);
+  }
+
   private void index(ChatRef chat, String value, String recordKey, String eventKey) {
     String key = Keys.join(chat.key(), value);
     if (db.jdbc.update(
@@ -359,7 +378,11 @@ public final class JdbcHistory implements History, ObservationStore {
       Instant time,
       String eventKey,
       boolean api) {
-    db.transaction.executeWithoutResult(
+    Long recalledAt = time == null ? null : time.toEpochMilli();
+    long observedAt = time == null ? System.currentTimeMillis() : recalledAt;
+    writeMessage(
+        chat,
+        messageId,
         tx -> {
           int count =
               db.jdbc.update(
@@ -367,10 +390,18 @@ public final class JdbcHistory implements History, ObservationStore {
                       + (api ? "recall_api_flag" : "recall_notice_flag")
                       + "=1,recalled_at=COALESCE(recalled_at,?)"
                       + " WHERE chat_key=? AND message_id=?",
-                  time.toEpochMilli(),
+                  recalledAt,
                   chat.key(),
                   messageId);
           if (count == 0) {
+            // MySQL can report zero changed rows for an idempotent update.
+            if (!db.jdbc
+                .queryForList(
+                    "SELECT 1 FROM astra_history WHERE chat_key=? AND message_id=? LIMIT 1",
+                    Integer.class,
+                    chat.key(),
+                    messageId)
+                .isEmpty()) return;
             String index = messageIndex == null ? "" : messageIndex;
             var m = new Message(messageId, index, "", List.of(), false, Map.of());
             db.jdbc.update(
@@ -387,8 +418,8 @@ public final class JdbcHistory implements History, ObservationStore {
                 messageId,
                 index,
                 JsonSupport.write(m),
-                time.toEpochMilli(),
-                time.toEpochMilli());
+                observedAt,
+                recalledAt);
             db.jdbc.update(
                 "UPDATE astra_history SET "
                     + (api ? "recall_api_flag" : "recall_notice_flag")
@@ -403,7 +434,8 @@ public final class JdbcHistory implements History, ObservationStore {
 
   public void saveStream(MessageEvent event, String mode) {
     if (!enabled) return;
-    db.transaction.executeWithoutResult(
+    writeMessage(
+        event.chat(), event.message().id(),
         tx -> {
           var previous = find(event.chat(), event.message().id(), null);
           String key =
