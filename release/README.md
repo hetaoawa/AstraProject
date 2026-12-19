@@ -1,20 +1,26 @@
 # 发布目录
 
-当前版本 **0.1.3，测试中**。运行 `scripts/build.ps1` 或 `sh scripts/build.sh` 后生成以下文件；只打包已有构建结果可使用 `scripts/package-release.ps1` / `package-release.sh`。
+当前版本 **0.1.4，测试中**。运行 `scripts/build.ps1` 或 `sh scripts/build.sh` 后生成以下文件；只打包已有构建结果可使用 `scripts/package-release.ps1` / `package-release.sh`。
 
 | 文件 | 用途 |
 | --- | --- |
-| `astra-runtime-0.1.3.zip` | 普通用户运行发行包，包含启动脚本、配置示例和示例插件 |
-| `astra-plugin-template-0.1.3.zip` | 初始化脚本使用的工程模板及开发工具 |
+| `astra-runtime-0.1.4.zip` | 普通用户运行发行包，包含启动脚本、配置示例和示例插件 |
+| `astra-plugin-template-0.1.4.zip` | 初始化脚本使用的工程模板及开发工具 |
 | `astra-release.properties` | 固定框架、API、模板版本及 ZIP 摘要 |
 | `init.ps1` / `init.sh` | 独立插件仓库的单脚本初始化入口 |
-| `astra-api-0.1.3.jar` / `.pom` | Maven 发布所需的 API 和独立 POM |
-| `astra-api-0.1.3-sources.jar` / `-javadoc.jar` | 使用 `-Papi-artifacts` 时生成的 API 源码和文档 |
-| `astra-runtime-0.1.3.jar` | 可执行框架 JAR，ZIP 中同一文件命名为 `astra.jar` |
-| `astra-example-plugin-0.1.3.jar` | 示例插件 |
+| `astra-api-0.1.4.jar` / `.pom` | Maven 发布所需的 API 和独立 POM |
+| `astra-api-0.1.4-sources.jar` / `-javadoc.jar` | 使用 `-Papi-artifacts` 时生成的 API 源码和文档 |
+| `astra-runtime-0.1.4.jar` | 可执行框架 JAR，ZIP 中同一文件命名为 `astra.jar` |
+| `astra-example-plugin-0.1.4.jar` | 示例插件 |
 | `SHA256SUMS` | 本次发行文件的 SHA-256 校验值 |
 
 运行 ZIP 不包含用户配置、凭据或数据库。示例插件放在 `examples/`，需要用户自行安装。ZIP 和 API 发布顺序见 [开发与发布](../docs/development.md)。历史构建遗留且未列入当前 `SHA256SUMS` 的文件不属于本次发行。
+
+## 0.1.4 更新
+
+- 适配 QQ 开放平台 20261218 更新，支持单聊建议提示、流式输入状态、Markdown 样式与群消息接收范围变更通知。
+- 对部分 OpenAPI 错误有限重试，自动发送遇到 40034005 或 40034128 时切换候选消息，并持久化已拒绝记录。
+- 分别缓存私聊和群聊富媒体 rkey，按一小时有效期刷新历史附件链接，并提供插件查询接口。
 
 ## 0.1.3 更新
 

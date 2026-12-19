@@ -143,7 +143,7 @@ JAR Manifest 必须包含：
 Plugin-Id: my-plugin
 Plugin-Version: 0.1.0
 Plugin-Class: top.hetaoawa.astra.runtime.AstraPluginManager$BridgePlugin
-Plugin-Requires: 0.1.3
+Plugin-Requires: 0.1.4
 Astra-Entrypoint: example.MyPlugin
 Astra-Api-Version: 1
 ```
