@@ -64,6 +64,22 @@ public interface PlatformApi {
         new UnsupportedOperationException("Interaction ACK unavailable"));
   }
 
+  /**
+   * Returns the latest raw rkey query value for private chats ({@code appid=1406}),
+   * independent of whether History is enabled. Returns null if unavailable or one hour old or older.
+   */
+  default String latestPrivateRkey() {
+    return null;
+  }
+
+  /**
+   * Returns the latest raw rkey query value for group chats ({@code appid=1407}),
+   * independent of whether History is enabled. Returns null if unavailable or one hour old or older.
+   */
+  default String latestGroupRkey() {
+    return null;
+  }
+
   /** Downloads a QQ attachment anonymously, preferring the WAV variant when available. */
   default CompletionStage<InboundMediaResult> downloadInbound(
       InboundAttachment attachment, int maxBytes) {

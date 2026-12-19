@@ -157,3 +157,7 @@ context.messaging().send(chat, card);
 `RequestPayload.toMap()` 将非空字段编码为平台要求的 snake_case，时间与操作枚举也采用平台格式。需要扩展字段时，可以通过 `call`、`raw` 传入 Map。`PlatformException` 保留平台错误码、`traceId` 和结果是否明确的信息。
 
 各接口的操作 ID、发送频率和消息额度见[接口限速与配额](rate-limits.md)。
+
+## QQ 富媒体链接
+
+运行时各 Bot 共享签名，私聊（`appid=1406`）与群聊（`appid=1407`）严格隔离。分别调用 `ctx.api().latestPrivateRkey()` 和 `ctx.api().latestGroupRkey()` 获取最新的原始查询参数值，无需再次编码。有效期自消息发生时间起固定为 **1 小时**，未采集到或已过期时返回 `null`。实时采集不依赖历史或归档开关。请勿记录签名或完整下载链接。

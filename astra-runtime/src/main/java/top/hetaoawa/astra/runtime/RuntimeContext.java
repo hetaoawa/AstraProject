@@ -19,6 +19,7 @@ final class RuntimeContext implements PluginContext {
   private final PlatformApi api;
   private final Directory directory;
   private final History history;
+  private MediaRkeyCache rkeyCache;
   private EventArchive archive;
   private PluginRouteTable routes;
   private ApiObservations apiObservations;
@@ -79,6 +80,26 @@ final class RuntimeContext implements PluginContext {
         services,
         configuration);
     this.archive = archive.scoped(bot);
+  }
+
+  RuntimeContext(
+      String owner,
+      BotId bot,
+      HandlerRegistry registry,
+      OutboundQueue outbound,
+      Directory directory,
+      JdbcHistory history,
+      SessionManager sessions,
+      TaskManager tasks,
+      ServiceRegistry services,
+      Map<String, Object> configuration,
+      JdbcEventArchive archive,
+      PluginRouteTable routes,
+      ApiObservations apiObservations,
+      MediaRkeyCache rkeyCache) {
+    this(owner, bot, registry, outbound, directory, history, sessions, tasks, services,
+        configuration, archive, routes, apiObservations);
+    this.rkeyCache = rkeyCache;
   }
 
   public EventArchive eventArchive() {
@@ -157,7 +178,7 @@ final class RuntimeContext implements PluginContext {
   }
 
   public History history() {
-    return history;
+    return rkeyCache == null ? history : new MediaRkeyHistory(history, rkeyCache);
   }
 
   public Map<String, Object> configuration() {
@@ -248,6 +269,18 @@ final class RuntimeContext implements PluginContext {
           NoticeEvent event, InteractionAckResult.Code code) {
         requireEnabled();
         return api.ackInteraction(event, code);
+      }
+
+      @Override
+      public String latestPrivateRkey() {
+        requireEnabled();
+        return rkeyCache == null ? null : rkeyCache.latestPrivate();
+      }
+
+      @Override
+      public String latestGroupRkey() {
+        requireEnabled();
+        return rkeyCache == null ? null : rkeyCache.latestGroup();
       }
 
       @Override

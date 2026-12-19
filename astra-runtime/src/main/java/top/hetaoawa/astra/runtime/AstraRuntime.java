@@ -31,6 +31,7 @@ public final class AstraRuntime implements DisposableBean {
   private JdbcRuntimeLease lease;
   private JdbcDirectory directory;
   private GroupDirectory groupDirectory;
+  private final MediaRkeyCache rkeyCache;
   private JdbcHistory history;
   private JdbcEventArchive archive;
   private JdbcLedger ledger;
@@ -51,6 +52,7 @@ public final class AstraRuntime implements DisposableBean {
 
   public AstraRuntime(AstraConfig config) {
     this.config = config;
+    rkeyCache = new MediaRkeyCache();
     try {
       start();
     } catch (Throwable e) {
@@ -118,6 +120,7 @@ public final class AstraRuntime implements DisposableBean {
     inbound = queues.inbound();
     directory = new JdbcDirectory(db, policies);
     history = new JdbcHistory(db, config.history().enabled(), codec);
+    rkeyCache.warm(history, bots.keySet());
     archive = new JdbcEventArchive(db, codec, config.eventArchive().enabled());
     ledger = new JdbcLedger(db);
     ledger.recoverInterrupted();
@@ -170,7 +173,8 @@ public final class AstraRuntime implements DisposableBean {
                 config.plugins().configuration().getOrDefault(owner, Map.of()),
                 archive,
                 routes,
-                apiObservations);
+                apiObservations,
+                rkeyCache);
     Path pluginPath = Path.of(config.plugins().directory());
     Files.createDirectories(pluginPath);
     plugins =
@@ -277,6 +281,7 @@ public final class AstraRuntime implements DisposableBean {
     event = QqEventCodec.normalizeInteraction(event);
     outbound.observe(event);
     apiObservations.observeReady(event);
+    if (event instanceof MessageEvent message) rkeyCache.observe(message);
     return pump.accept(event);
   }
 
