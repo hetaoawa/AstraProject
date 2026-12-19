@@ -53,11 +53,13 @@ public final class TokenManager {
             response.headers().map(),
             data,
             false);
-      if (response.statusCode() / 100 != 2 || QqJson.string(data.get("access_token")).isBlank())
+      String code = QqErrorCodes.code(data);
+      if (response.statusCode() / 100 != 2 || !code.isBlank() && !code.equals("0")
+          || QqJson.string(data.get("access_token")).isBlank())
         throw new top.hetaoawa.astra.api.PlatformException(
             "Access token acquisition failed",
             response.statusCode(),
-            QqJson.string(data.get("code")),
+            code,
             response.headers().firstValue("X-Tps-Trace-Id").orElse(""),
             true,
             null);
@@ -65,13 +67,17 @@ public final class TokenManager {
       long ttl = QqJson.number(data.get("expires_in"), 7200);
       refreshAt = Instant.now().plusSeconds(Math.max(1, ttl > 120 ? ttl - 60 : ttl / 2));
       return token;
-    } catch (top.hetaoawa.astra.api.PlatformException e) {
+    } catch (top.hetaoawa.astra.api.PlatformException | java.util.concurrent.CancellationException e) {
       throw e;
     } catch (Exception e) {
       if (e instanceof InterruptedException) Thread.currentThread().interrupt();
       throw new top.hetaoawa.astra.api.PlatformException(
           "Access token transport failed", 0, "", "", false, e);
     }
+  }
+
+  public synchronized void invalidateIfMatches(String rejectedToken) {
+    if (Objects.equals(token, rejectedToken)) invalidate();
   }
 
   public synchronized void invalidate() {

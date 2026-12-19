@@ -128,7 +128,7 @@ public final class JdbcOutboundStore implements OutboundStore {
           var candidates =
               db.jdbc.query(
                   "SELECT reply_key,message_id,next_seq,expires_at FROM astra_reply_contexts"
-                      + " WHERE chat_key=? AND expires_at>? AND next_seq<"
+                      + " WHERE chat_key=? AND rejected=0 AND expires_at>? AND next_seq<"
                       + limit
                       + filter
                       + " ORDER BY expires_at DESC,reply_key DESC LIMIT 1",
@@ -146,7 +146,7 @@ public final class JdbcOutboundStore implements OutboundStore {
                   null);
             if (db.jdbc.update(
                     "UPDATE astra_reply_contexts SET next_seq=? WHERE reply_key=? AND next_seq=?"
-                        + " AND expires_at>? AND next_seq<"
+                        + " AND rejected=0 AND expires_at>? AND next_seq<"
                         + limit,
                     sequence,
                     row.key(),
@@ -174,7 +174,7 @@ public final class JdbcOutboundStore implements OutboundStore {
           if (sender != null)
             db.jdbc.update(
                 "UPDATE astra_reply_contexts SET sender_user_openid=COALESCE(sender_user_openid,?),"
-                    + "sender_union_openid=COALESCE(sender_union_openid,?) WHERE reply_key=?",
+                    + "sender_union_openid=COALESCE(sender_union_openid,?) WHERE reply_key=? AND rejected=0",
                 sender.userOpenid(),
                 sender.unionOpenid(),
                 Keys.join(chatKey, messageId));
@@ -219,7 +219,7 @@ public final class JdbcOutboundStore implements OutboundStore {
         .jdbc
         .query(
             "SELECT sender_user_openid,sender_union_openid FROM astra_reply_contexts"
-                + " WHERE reply_key=? AND expires_at>?",
+                + " WHERE reply_key=? AND rejected=0 AND expires_at>?",
             (r, n) -> new GroupSender(r.getString(1), r.getString(2)),
             Keys.join(chatKey, messageId),
             now)
@@ -252,19 +252,42 @@ public final class JdbcOutboundStore implements OutboundStore {
           "",
           true,
           null);
-    var contexts =
-        db.jdbc.query(
-            "SELECT expires_at FROM astra_reply_contexts WHERE reply_key=?",
-            (r, n) -> r.getLong(1),
-            Keys.join(group.chatKey(), reply.messageId()));
-    if (reply.expiresAt() <= now || contexts.isEmpty() || contexts.getFirst() <= now)
+    checkReply(group.chatKey(), reply.messageId(), now);
+    if (reply.expiresAt() <= now)
       throw new PlatformException(
           "Passive reply expired before transmission", 0, "REPLY_EXPIRED", "", true, null);
     return policy;
   }
 
+  @Override
+  public void checkReply(String chatKey, String messageId, long now) {
+    var contexts =
+        db.jdbc.query(
+            "SELECT expires_at FROM astra_reply_contexts WHERE reply_key=? AND rejected=0",
+            (r, n) -> r.getLong(1),
+            Keys.join(chatKey, messageId));
+    if (contexts.isEmpty() || contexts.getFirst() <= now)
+      throw new PlatformException(
+          "Passive reply expired before transmission", 0, "REPLY_EXPIRED", "", true, null);
+  }
+
+  private boolean isStarted(String jobId) {
+    return db.jdbc.query("SELECT state FROM astra_outbound WHERE job_id=?",
+        rows -> rows.next() && "STARTED".equals(rows.getString(1)), jobId);
+  }
+
+  public synchronized long continueStarted(String jobId, GroupReply group, Reply reply, long now) {
+    requireLease();
+    return db.transaction.execute(tx -> {
+      if (!isStarted(jobId)) return -1L;
+      return group == null ? 0L : validateGroupReply(group, reply, now).privilege(group.adminOpenid());
+    });
+  }
+
   public synchronized boolean retryRejectedReply(
       String jobId,
+      String chatKey,
+      String messageId,
       GroupReply group,
       long generation,
       boolean quotaRejected,
@@ -273,10 +296,16 @@ public final class JdbcOutboundStore implements OutboundStore {
     requireLease();
     return db.transaction.execute(
         tx -> {
-          if (db.jdbc.update(
-                  "UPDATE astra_outbound SET state='PENDING' WHERE job_id=? AND state='STARTED'",
-                  jobId)
-              == 0) return false;
+          if (!isStarted(jobId)) return false;
+          // Relationship cleanup may already have deleted the reservation while HTTP was in flight.
+          String conflict = db.dialect.equals("mysql")
+              ? " ON DUPLICATE KEY UPDATE " : " ON CONFLICT(reply_key) DO UPDATE SET ";
+          db.jdbc.update(
+              "INSERT INTO astra_reply_contexts"
+                  + "(reply_key,chat_key,message_id,next_seq,maximum,expires_at,rejected)"
+                  + " VALUES(?,?,?,0,0,?,1)" + conflict
+                  + "rejected=1,sender_user_openid=NULL,sender_union_openid=NULL",
+              Keys.join(chatKey, messageId), chatKey, messageId, expiresAt);
           if (group != null)
             recordGroupReplyOutcome(group, generation, quotaRejected, now, expiresAt);
           return true;
@@ -292,11 +321,18 @@ public final class JdbcOutboundStore implements OutboundStore {
       boolean quotaRejected,
       long now,
       long expiresAt) {
-    db.transaction.executeWithoutResult(
-        tx -> {
-          if (finishJob(jobId, state, result) != 0)
-            recordGroupReplyOutcome(group, generation, quotaRejected, now, expiresAt);
-        });
+    tryFinishGroupReply(jobId, state, result, group, generation, quotaRejected, now, expiresAt);
+  }
+
+  @Override
+  public synchronized boolean tryFinishGroupReply(
+      String jobId, String state, String result, GroupReply group, long generation,
+      boolean quotaRejected, long now, long expiresAt) {
+    return Boolean.TRUE.equals(db.transaction.execute(tx -> {
+      if (finishJob(jobId, state, result) == 0) return false;
+      recordGroupReplyOutcome(group, generation, quotaRejected, now, expiresAt);
+      return true;
+    }));
   }
 
   private void recordGroupReplyOutcome(
@@ -386,10 +422,31 @@ public final class JdbcOutboundStore implements OutboundStore {
     finishJob(id, state, result);
   }
 
+  @Override
+  public boolean settled(String id) {
+    return Boolean.TRUE.equals(db.jdbc.query(
+        "SELECT state FROM astra_outbound WHERE job_id=?",
+        rows -> rows.next() && !"PENDING".equals(rows.getString(1)) && !"STARTED".equals(rows.getString(1)),
+        id));
+  }
+
+  @Override
+  public boolean tryFinish(String id, String state, String result) {
+    return finishJob(id, state, result) > 0;
+  }
+
+  @Override
+  public boolean finished(String id, String state, String result) {
+    return Boolean.TRUE.equals(db.jdbc.query(
+        "SELECT state,result_json FROM astra_outbound WHERE job_id=?",
+        rows -> rows.next() && state.equals(rows.getString(1)) && result.equals(rows.getString(2)),
+        id));
+  }
+
   private int finishJob(String id, String state, String result) {
     return db.jdbc.update(
         "UPDATE astra_outbound SET state=?,result_json=? WHERE job_id=? AND state"
-            + " IN('STARTED','PENDING')",
+            + ("REJECTED".equals(state) ? "='PENDING'" : " IN('STARTED','PENDING')"),
         state,
         result,
         id);

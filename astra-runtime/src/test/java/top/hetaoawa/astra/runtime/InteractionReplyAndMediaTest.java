@@ -542,7 +542,7 @@ class InteractionReplyAndMediaTest {
           List.of(
               "INTERACTION_CREATE",
               "GROUP_ADD_ROBOT",
-              "GROUP_MSG_RECEIVE",
+              "GROUP_BOT_RECV_SCOPE_CHANGE",
               "FRIEND_ADD",
               "C2C_MSG_RECEIVE")) {
         Scene scene =
@@ -565,7 +565,7 @@ class InteractionReplyAndMediaTest {
               notice(BOT, Scene.GROUP, "FRIEND_ADD", OUTER, Instant.now()),
               notice(BOT, Scene.C2C, "GROUP_ADD_ROBOT", OUTER, Instant.now()),
               notice(BOT, Scene.GROUP, "GROUP_BOT_PROACTIVE_MSG_CHANGE", OUTER, Instant.now()),
-              notice(BOT, Scene.GROUP, "GROUP_BOT_RECV_SCOPE_CHANGE", OUTER, Instant.now()),
+              notice(BOT, Scene.GROUP, "GROUP_MSG_RECEIVE", OUTER, Instant.now()),
               notice(BOT, Scene.GROUP, "GROUP_BOT_PERMISSION_CHANGE", OUTER, Instant.now()),
               notice(BOT, Scene.GROUP, "GROUP_MEMBER_ROLE_CHANGE", OUTER, Instant.now()),
               notice(BOT, Scene.GROUP, "GROUP_MSG_REJECT", OUTER, Instant.now()),
@@ -636,7 +636,7 @@ class InteractionReplyAndMediaTest {
             messaging.send(new ChatRef(BOT, Scene.GROUP, "chat", ""), MessagePayload.text("hold"));
         assertTrue(entered.await(5, TimeUnit.SECONDS));
         Duration validity = Duration.ofMillis(800);
-        var source = notice(BOT, Scene.GROUP, "GROUP_MSG_RECEIVE", OUTER, Instant.now());
+        var source = notice(BOT, Scene.GROUP, "GROUP_BOT_RECV_SCOPE_CHANGE", OUTER, Instant.now());
         var queued = messaging.reply(source, MessagePayload.text("queued"), validity);
         assertFalse(queued.toCompletableFuture().isDone());
         Thread.sleep(validity.plusMillis(100));

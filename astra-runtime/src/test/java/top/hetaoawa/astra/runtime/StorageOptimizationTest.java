@@ -23,7 +23,7 @@ class StorageOptimizationTest {
     String url = "jdbc:sqlite:" + temp.resolve("v7-idempotent.db");
     try (var db = new JdbcDatabase("sqlite", url, "", "")) {
       assertEquals(
-          8, db.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
+          9, db.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
       var indexNames =
           new HashSet<>(
               db.jdbc.query(
@@ -49,7 +49,7 @@ class StorageOptimizationTest {
     }
     try (var reopened = new JdbcDatabase("sqlite", url, "", "")) {
       assertEquals(
-          8,
+          9,
           reopened.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
     }
   }
@@ -481,8 +481,14 @@ class StorageOptimizationTest {
             return -1;
           }
 
+          public long continueStarted(String jobId, GroupReply group, Reply reply, long now) {
+            return -1;
+          }
+
           public boolean retryRejectedReply(
               String jobId,
+              String chatKey,
+              String messageId,
               GroupReply group,
               long generation,
               boolean quotaRejected,

@@ -31,10 +31,10 @@
 | --- | ---: | --- |
 | 100 次/秒 | 2 | 群聊发送、单聊发送 |
 | 50 次/秒 | 13 | 子频道删/查/改/创建及列表，频道详情，当前 机器人信息及频道列表，交互回执，分享链接，群/单聊媒体上传，单聊流式发送 |
-| 30 次/秒 | 2 | 群基本信息、群公告列表，各自独立计数，突发额度为 0 |
+| 30 次/秒 | 3 | 群机器人状态、群基本信息、群公告列表，各自独立计数，突发额度为 0 |
 | 10 次/秒 | 7 | 用户基本信息查询，群/单聊分片上传准备与完成，群/单聊撤回 |
 | 60 次/分钟 | 11 | 入群审批，群黑名单添加，群成员列表，禁言设置，入群策略列表/创建/删除/修改/执行/白名单，指令面板目标设置 |
-| 30 次/分钟 | 9 | 批量移出群成员，群 bot 状态，入群申请列表，群黑名单查询，单个群成员资料，禁言设置查询，菜单查询，指令面板列表/详情 |
+| 30 次/分钟 | 8 | 批量移出群成员，入群申请列表，群黑名单查询，单个群成员资料，禁言设置查询，菜单查询，指令面板列表/详情 |
 | 10 次/分钟 | 3 | 指令面板创建/修改/删除 |
 | 5 次/分钟 | 1 | 菜单设置 |
 | 令牌桶补充 2 次/分钟、容量 10；另有 10 次/分钟窗口 | 1 | `GET /gateway` |
@@ -112,12 +112,18 @@
 | WebSocket 会话创建额度 | 使用 `/gateway/bot` 返回的 `session_start_limit.remaining` 和 `reset_after`；缺失时分别采用 Long.MAX_VALUE 和 24 小时；会话预算在内存维护 |
 | 平台反馈冷却 | HTTP 429 或下述业务码，暂停该 bot 环境的对应操作；未知路由按 HTTP 方法 + 具体路径暂停 |
 | 冷却结束时间 | 默认当前时间 + 1 秒、Retry-After 指定时间、已有冷却结束时间三者取最大值；支持秒数及 HTTP 日期 |
-| 失败调用重发 | `Messaging.send` 自动借用的 ID 被平台明确拒绝时按[消息规则](messages.md#自动使用被动回复)更换 ID 或尝试主动发送 |
+| 失败调用重发 | JSON 请求合计最多 3 次。仅 `40011027` 可换凭证重试一次，服务端错误仅重试 GET 和固定去重对的普通群聊、单聊发送 |
 | 所有 OpenAPI 共用的固定 QPS／每日调用总额 | 当前未配置；`budgets: []` |
 
 代码识别的冷却业务码为：`100001`、`40034100`、`20028`、`304045`、`304049`、`304050`、`304052`、`503004`、`610013`、`620006`、`1100100`、`1100308`。这些码不一定包含明确的频率、目标范围或重置时间。
 
 HTTP 429 或上述业务码会暂停当前 bot 环境中对应操作的后续调用。无法确认用户或群范围时，暂停整个操作；其他接口继续运行。冷却结束时间取 `Retry-After`、配置的 `cooldown` 和已有结束时间中的最晚值，刚失败的请求不会重发。错误解析保留 `err_code` 或旧 `code`、`trace_id` 和响应头。参考 [调用与错误指南](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)。
+
+自动发送收到明确的 `40034005` 或 `40034128` 且此前结果均明确时，作废该 ID，换候选并领取新序号后发起新请求。最多选用 3 个 ID，提前耗尽时重新检查关系、主动开关和单目标每日上限，任一阻断均禁止主动兜底。显式回复不切换。凭证失效（`40011027`）重试保留当前去重对。
+
+服务端错误严格限于 `50000000`～`59999999`，退避 1 秒、2 秒并各加 0～250 毫秒随机抖动。发送须固定 `msg_id` 和 `msg_seq`，路径、查询和正文保持原样。主动、仅事件 ID、流式和管理写请求遇此类错误停止。凭证失效只清除被拒的令牌，外部 COS PUT 的 401 不影响机器人凭证。
+
+`40034145`、`40034146` 阻断对应用户、群当日主动发送。`40054013`、`40034105` 阻断至收到单聊接收通知、群主动开关开启通知或查询确认开启。以上均保留合法被动回复。
 
 凭证使用 `TokenManager` 缓存，刷新时间见上表；命中缓存时没有 HTTP 调用，也不扣额度。参考 [凭证文档](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/access-token.html)。
 
@@ -194,7 +200,7 @@ HTTP 429 或上述业务码会暂停当前 bot 环境中对应操作的后续调
 | `v2_groups_group_id_upload_prepare.post` | `POST /v2/groups/{group_id}/upload_prepare` | 10/秒 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_id_upload_prepare.post.html) |
 | `v2_groups_group_openid_approval_join_request_member_openid.post` | `POST /v2/groups/{group_openid}/approval_join_request/{member_openid}` | 60/分钟 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_approval_join_request_member_openid.post.html) |
 | `v2_groups_group_openid_batch_remove_members.post` | `POST /v2/groups/{group_openid}/batch_remove_members` | 30/分钟 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_batch_remove_members.post.html) |
-| `v2_groups_group_openid_bot_state.get` | `GET /v2/groups/{group_openid}/bot_state` | 30/分钟 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html) |
+| `v2_groups_group_openid_bot_state.get` | `GET /v2/groups/{group_openid}/bot_state` | 30/秒 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html) |
 | `v2_groups_group_openid_files.post` | `POST /v2/groups/{group_openid}/files` | 50/秒 | srv_send_msg=true时叠加对应消息预算 | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_files.post.html) |
 | `v2_groups_group_openid_announces.get` | `GET /v2/groups/{group_openid}/announces` | 30/秒 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_announces.get.html) |
 | `v2_groups_group_openid_info.get` | `GET /v2/groups/{group_openid}/info` | 30/秒 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_info.get.html) |
@@ -228,12 +234,12 @@ HTTP 429 或上述业务码会暂停当前 bot 环境中对应操作的后续调
 | `v2_users_user_openid_messages.post` | `POST /v2/users/{user_openid}/messages` | 100/秒 | 单聊主动/被动/召回 | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html) |
 | `v2_users_user_openid_stream_messages.post` | `POST /v2/users/{user_openid}/stream_messages` | 50/秒 | stream_msg_id为空计单聊业务额度，非空仅计接口及配置预算 | [文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_stream_messages.post.html) |
 | `get_guild_api_permission` | `GET /guilds/{guild_id}/api_permission` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/api_permissions/get_guild_api_permission.html) |
-| `delete_guild_announces` | `DELETE /guilds/{guild_id}/announces/{message_id}` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/announces/delete_guild_announces.html) |
+| `delete_guild_announces`【已下线】 | `DELETE /guilds/{guild_id}/announces/{message_id}` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/announces/delete_guild_announces.html) |
 | `post_api_permission_demand` | `POST /guilds/{guild_id}/api_permission/demand` | 未设固定频率 | 频道默认3/日 | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/api_permissions/post_api_permission_demand.html) |
 | `audio_control` | `POST /channels/{channel_id}/audio` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/audio/audio_control.html) |
 | `delete_mic` | `DELETE /channels/{channel_id}/mic` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/audio/delete_mic.html) |
 | `delete_thread` | `DELETE /channels/{channel_id}/threads/{thread_id}` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/delete_thread.html) |
-| `post_guild_announces` | `POST /guilds/{guild_id}/announces` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/announces/post_guild_announces.html) |
+| `post_guild_announces`【已下线】 | `POST /guilds/{guild_id}/announces` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/announces/post_guild_announces.html) |
 | `put_mic` | `PUT /channels/{channel_id}/mic` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/audio/put_mic.html) |
 | `get_threads_list` | `GET /channels/{channel_id}/threads` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/get_threads_list.html) |
 | `get_thread` | `GET /channels/{channel_id}/threads/{thread_id}` | 未设固定频率 | — | [文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/get_thread.html) |

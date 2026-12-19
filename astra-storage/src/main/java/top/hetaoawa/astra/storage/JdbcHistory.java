@@ -458,7 +458,10 @@ public final class JdbcHistory implements History, ObservationStore {
                   (r, n) -> r.getString(1),
                   key);
           if (!latest.isEmpty() && latest.getFirst().equals(event.key())) return;
-          if (mode.equals("append") && previous.isPresent()) {
+          Object state = event.data().raw().get("input_state");
+          boolean emptyTail = mode.equals("replace") && event.message().text().isEmpty()
+              && state instanceof Number value && (value.intValue() == 11 || value.intValue() == 20);
+          if ((mode.equals("append") || emptyTail) && previous.isPresent()) {
             var before = previous.get().message();
             var segments = new ArrayList<>(before.segments());
             segments.addAll(event.message().segments());

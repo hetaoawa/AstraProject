@@ -175,6 +175,12 @@ class WebhookAndObservationTest {
       observer.before(next);
       observer.after(next, new ApiResponse(200, Map.of("id", "stream"), ""), null);
       observer.after(next, new ApiResponse(200, Map.of("id", "stream"), ""), null);
+      for (int state : List.of(11, 20)) {
+        var tail = job(bot, "tail" + state, "POST", "/v2/users/u/stream_messages",
+            Map.of("input_mode", "replace", "input_state", state, "content_raw", ""));
+        observer.before(tail);
+        observer.after(tail, new ApiResponse(200, Map.of("id", "stream"), ""), null);
+      }
       assertEquals(
           "hello world",
           history
@@ -182,6 +188,11 @@ class WebhookAndObservationTest {
               .orElseThrow()
               .message()
               .text());
+      var replaced = job(bot, "replacement", "POST", "/v2/users/u/stream_messages",
+          Map.of("input_mode", "replace", "input_state", 20, "content_raw", "final"));
+      observer.after(replaced, new ApiResponse(200, Map.of("id", "stream"), ""), null);
+      assertEquals("final", history.find(new ChatRef(bot, Scene.C2C, "u", ""), "stream", null)
+          .orElseThrow().message().text());
     }
   }
 

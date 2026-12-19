@@ -1,0 +1,1 @@
+ALTER TABLE astra_reply_contexts ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0;

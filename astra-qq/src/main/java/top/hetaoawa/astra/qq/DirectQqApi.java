@@ -10,6 +10,14 @@ import java.util.function.Supplier;
 import top.hetaoawa.astra.api.*;
 
 public final class DirectQqApi extends QqPlatformWorkflows {
+  private final StreamTracker streams;
+  private final Backoff backoff;
+
+  @FunctionalInterface
+  public interface Backoff {
+    void waitFor(long millis) throws InterruptedException;
+  }
+
   private final BotCredentials bot;
   private final HttpClient client;
   private final TokenManager tokens;
@@ -43,12 +51,19 @@ public final class DirectQqApi extends QqPlatformWorkflows {
 
   public DirectQqApi(
       BotCredentials bot, RouteCatalog routes, HttpClient client, OutboundLimits limits) {
+    this(bot, routes, client, limits, Thread::sleep);
+  }
+
+  public DirectQqApi(BotCredentials bot, RouteCatalog routes, HttpClient client,
+      OutboundLimits limits, Backoff backoff) {
     super(
         bot.bot(), new Acknowledgements(Clock.systemUTC(), 8192, Duration.ofMinutes(5)), () -> {});
+    this.backoff = backoff;
     this.bot = bot;
     this.routes = routes;
     this.client = client;
     this.limits = limits;
+    streams = limits == null ? new StreamTracker() : limits.streams;
     tokens = new TokenManager(bot, client, limits);
     if (limits != null)
       limits.resolver((method, path) -> execute(method, path, Map.of(), Map.of()).data());
@@ -130,34 +145,76 @@ public final class DirectQqApi extends QqPlatformWorkflows {
     URI uri = bot.apiBase().resolve(path + suffix);
     if (!Objects.equals(uri.getHost(), bot.apiBase().getHost()))
       throw new IllegalArgumentException("API host mismatch");
-    var builder =
-        HttpRequest.newBuilder(uri)
-            .timeout(bot.timeout())
-            .header("Content-Type", "application/json");
-    if (!path.equals("/app/getAppAccessToken"))
-      builder.header("Authorization", "QQBot " + token(before));
-    builder.method(
-        method,
-        body.isEmpty() && Set.of("GET", "DELETE").contains(method)
-            ? HttpRequest.BodyPublishers.noBody()
-            : HttpRequest.BodyPublishers.ofString(QqJson.write(body)));
+    var chunk = MessageChecks.validate(method, path, body);
+    if (chunk != null && !body.containsKey("index")) {
+      body = new LinkedHashMap<>(body);
+      body.put("index", 0);
+    }
+    String json = body.isEmpty() && Set.of("GET", "DELETE").contains(method)
+        ? null : QqJson.write(body);
+    boolean replayable = method.equals("GET")
+        || method.equals("POST") && path.matches("/v2/(groups|users)/[^/]+/messages")
+            && body.get("msg_id") instanceof String id && !id.isBlank()
+            && MessageChecks.integer(body.get("msg_seq"))
+            && ((Number) body.get("msg_seq")).longValue() > 0;
+    streams.begin(path, chunk);
+    ApiResponse result = null;
     boolean transmitted = false;
-    try (var permit = admit(method, path, body, false, before)) {
-      transmitted = true;
-      return response(
-          send(builder.build(), before),
-          method,
-          path,
-          body,
-          false);
-    } catch (PlatformException e) {
-      throw e;
-    } catch (CancellationException e) {
+    OutboundLimits.SwitchRead setting = null;
+    try {
+      boolean refreshed = false;
+      boolean serverFailure = false;
+      int delays = 0;
+      for (int attempt = 1; ; attempt++) {
+        if (before instanceof QueuedTransmission guard) {
+          guard.check();
+          while (!guard.ready()) {
+            Thread.sleep(250);
+            guard.check();
+          }
+        }
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        String credential = path.equals("/app/getAppAccessToken") ? null : token(before);
+        var builder = HttpRequest.newBuilder(uri).timeout(bot.timeout())
+            .header("Content-Type", "application/json");
+        if (credential != null) builder.header("Authorization", "QQBot " + credential);
+        var request = builder.method(method, json == null ? HttpRequest.BodyPublishers.noBody()
+            : HttpRequest.BodyPublishers.ofString(json)).build();
+        try (var permit = attempt == 1 ? admit(method, path, body, false, before)
+            : limits == null ? (OutboundLimits.Permit) () -> {}
+            : limits.acquire(method, path, body, false, before, true)) {
+          if (attempt == 1) setting = captureSwitch(method, path, body, before);
+          transmitted = true;
+          result = response(send(request, before), method, path, body, false, setting);
+          if (setting != null && method.equals("GET")) setting.apply(result.data());
+          return result;
+        } catch (PlatformException failure) {
+          if (failure.status() <= 0 || failure.status() == 429 || !failure.outcomeKnown())
+            throw failure;
+          if (!serverFailure && before instanceof QueuedTransmission guard
+              && (failure.status() == 400 || failure.status() / 100 == 2)
+              && ("40034005".equals(failure.code()) || "40034128".equals(failure.code())))
+            guard.rejectedReply();
+          boolean expired = credential != null && QqErrorCodes.TOKEN_EXPIRED.equals(failure.code());
+          if (expired) tokens.invalidateIfMatches(credential);
+          if (attempt == 3 || credential == null) throw failure;
+          if (expired && !refreshed) {
+            refreshed = true;
+          } else if (replayable && QqErrorCodes.server(failure.code())) {
+            serverFailure = true;
+            if (before instanceof QueuedTransmission guard) guard.check();
+            backoff.waitFor((1000L << delays++) + ThreadLocalRandom.current().nextLong(251));
+          } else throw failure;
+        }
+      }
+    } catch (PlatformException | CancellationException | IllegalArgumentException e) {
       throw e;
     } catch (Exception e) {
       if (e instanceof InterruptedException) Thread.currentThread().interrupt();
-      throw new PlatformException(
-          "QQ API call failed; request was not retried", 0, "", "", !transmitted, e);
+      throw new PlatformException("QQ API call failed", 0, "", "", !transmitted, e);
+    } finally {
+      if (setting != null && !(before instanceof QueuedTransmission)) setting.close();
+      streams.finish(path, chunk, result);
     }
   }
 
@@ -183,7 +240,19 @@ public final class DirectQqApi extends QqPlatformWorkflows {
     }
   }
 
+  private OutboundLimits.SwitchRead captureSwitch(
+      String method, String path, Map<String, Object> body, Runnable before) {
+    if (limits == null) return null;
+    var setting = limits.beginSwitchRead(method, path, body);
+    if (before instanceof QueuedTransmission guard) guard.capture(setting);
+    return setting;
+  }
+
   interface QueuedTransmission extends OutboundLimits.Guard {
+    void capture(OutboundLimits.SwitchRead setting);
+
+    void rejectedReply();
+
     CompletableFuture<HttpResponse<String>> send(
         Supplier<CompletableFuture<HttpResponse<String>>> transport, boolean targetRequest);
   }
@@ -220,7 +289,7 @@ public final class DirectQqApi extends QqPlatformWorkflows {
       String method,
       String path,
       Map<String, Object> request,
-      boolean external) {
+      boolean external, OutboundLimits.SwitchRead setting) {
     String trace = response.headers().firstValue("X-Tps-Trace-Id").orElse("");
     Map<String, Object> data;
     try {
@@ -249,12 +318,11 @@ public final class DirectQqApi extends QqPlatformWorkflows {
           response.headers().map());
     }
     if (trace.isBlank()) trace = QqJson.string(data.get("trace_id"));
-    String code = QqJson.string(data.getOrDefault("err_code", data.get("code")));
+    String code = QqErrorCodes.code(data);
     if (limits != null)
       limits.feedback(
-          method, path, request, response.statusCode(), response.headers().map(), data, external);
+          method, path, request, response.statusCode(), response.headers().map(), data, external, setting);
     if (response.statusCode() / 100 != 2 || !code.isBlank() && !code.equals("0")) {
-      if (response.statusCode() == 401) tokens.invalidate();
       throw new PlatformException(
           QqJson.string(
               data.getOrDefault("message", data.getOrDefault("msg", "QQ API rejected request"))),
@@ -313,7 +381,7 @@ public final class DirectQqApi extends QqPlatformWorkflows {
                   uploaded.headers().firstValue("X-Tps-Trace-Id").orElse(""),
                   uploaded.headers().map()));
         return CompletableFuture.completedFuture(
-            response(uploaded, "PUT", uploadUrl, Map.of(), true));
+            response(uploaded, "PUT", uploadUrl, Map.of(), true, null));
       }
     } catch (Throwable e) {
       return CompletableFuture.failedFuture(
@@ -344,6 +412,7 @@ public final class DirectQqApi extends QqPlatformWorkflows {
           || path.contains("?")
           || path.contains("#"))
         throw new IllegalArgumentException("Invalid multipart API request");
+      MessageChecks.multipart(path, fields, files);
       String boundary = "astra-" + UUID.randomUUID();
       var data = new java.io.ByteArrayOutputStream();
       for (var field : fields.entrySet()) {
@@ -376,27 +445,32 @@ public final class DirectQqApi extends QqPlatformWorkflows {
         data.write("\r\n".getBytes(StandardCharsets.UTF_8));
       }
       data.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+      String credential = token(before);
       var request =
           HttpRequest.newBuilder(bot.apiBase().resolve(path))
               .timeout(bot.timeout())
-              .header("Authorization", "QQBot " + token(before))
+              .header("Authorization", "QQBot " + credential)
               .header("Content-Type", "multipart/form-data; boundary=" + boundary)
               .method(method, HttpRequest.BodyPublishers.ofByteArray(data.toByteArray()))
               .build();
-      try (var permit = admit(method, path, new LinkedHashMap<>(fields), false, before)) {
-        transmitted = true;
-        return CompletableFuture.completedFuture(
-            response(
-                send(request, before),
-                method,
-                path,
-                new LinkedHashMap<>(fields),
-                false));
+      var body = new LinkedHashMap<String, Object>(fields);
+      try (var permit = admit(method, path, body, false, before)) {
+        var setting = captureSwitch(method, path, body, before);
+        try {
+          transmitted = true;
+          return CompletableFuture.completedFuture(
+              response(send(request, before), method, path, body, false, setting));
+        } finally {
+          if (setting != null && !(before instanceof QueuedTransmission)) setting.close();
+        }
+      } catch (PlatformException failure) {
+        if (QqErrorCodes.TOKEN_EXPIRED.equals(failure.code())) tokens.invalidateIfMatches(credential);
+        throw failure;
       }
     } catch (Throwable error) {
       return CompletableFuture.failedFuture(
           error instanceof PlatformException || error instanceof CancellationException
-              ? error
+              || error instanceof IllegalArgumentException ? error
               : new PlatformException(
                   "Multipart request failed; not retried", 0, "", "", !transmitted, error));
     }

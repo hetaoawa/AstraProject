@@ -19,6 +19,62 @@ class PlatformNovemberUpdateTest {
   private final BotId bot = new BotId("bot", "production");
 
   @Test
+  void invalidQueryRequiresTheExactRequestedUser() {
+    try (var db = database("query")) {
+      var directory = new JdbcDirectory(db, List.of(new BotPolicy(bot, 1, 10, "", false)));
+      var observer = new ApiObservations(directory, new JdbcHistory(db, false));
+      var user = new Identity(bot, EntityType.USER, "user_openid", "u");
+      for (String query : List.of("other", "u")) {
+        var job = new OutboundQueue.Job("query", bot, "p", "GET", "/v2/users/u/info",
+            Map.of("user_id", query), Map.of(), null, null, Map.of(), Map.of(), 0);
+        observer.after(job, null, new PlatformException("Bad query", 400, "40011036", "", true, null));
+        assertEquals(query.equals("u"), directory.unavailable(user));
+      }
+    }
+  }
+
+  @Test
+  void proactiveSwitchAndDayLimitNeverBlockPassiveReplies() {
+    var tick = new AtomicLong(Instant.parse("2026-12-18T00:00:00Z").toEpochMilli());
+    var clock = new Clock() {
+      public ZoneId getZone() { return ZoneOffset.UTC; }
+      public Clock withZone(ZoneId zone) { return this; }
+      public Instant instant() { return Instant.ofEpochMilli(tick.get()); }
+    };
+    try (var db = database("proactive")) {
+      var limits = new OutboundLimits(bot, new RouteCatalog(), OutboundLimits.Policy.defaults(),
+          new JdbcQuotaStore(db), clock);
+      for (boolean user : List.of(true, false)) {
+        String path = user ? "/v2/users/u/messages" : "/v2/groups/g/messages";
+        String query = user ? "/v2/users/u/info" : "/v2/groups/g/bot_state";
+        int disabled = user ? 40054013 : 40034105;
+        for (boolean notification : List.of(true, false)) {
+          limits.feedback("POST", path, Map.of(), 400, Map.of(), Map.of("err_code", disabled), false);
+          assertThrows(PlatformException.class, () -> limits.checkTarget("POST", path, Map.of()));
+          limits.checkTarget("POST", path, Map.of("msg_id", "reply"));
+          if (notification) {
+            var event = new QqEventCodec().normalize(bot, Map.of(
+                "t", user ? "C2C_MSG_RECEIVE" : "GROUP_BOT_PROACTIVE_MSG_CHANGE",
+                "d", user ? Map.of("openid", "u") : Map.of("group_openid", "g", "allow_proactive_msg", true)));
+            limits.observe(event);
+          } else {
+            try (var read = limits.beginSwitchRead("GET", query)) {
+              read.apply(Map.of("allow_proactive_msg", true));
+            }
+          }
+          limits.checkTarget("POST", path, Map.of());
+        }
+        limits.feedback("POST", path, Map.of(), 400, Map.of(),
+            Map.of("code", user ? 40034145 : 40034146), false);
+        assertThrows(PlatformException.class, () -> limits.checkTarget("POST", path, Map.of()));
+        limits.checkTarget("POST", path, Map.of("event_id", "reply"));
+        tick.addAndGet(Duration.ofDays(1).toMillis());
+        limits.checkTarget("POST", path, Map.of());
+      }
+    }
+  }
+
+  @Test
   void userInfoPreservesFalseAndUnknownAndReportsNonFriendErrors() throws Exception {
     var api = new FakeApi();
     var response =
@@ -106,13 +162,21 @@ class PlatformNovemberUpdateTest {
               .isEmpty());
       assertTrue(directory.related(identity, 0, 20).items().isEmpty());
       observer.after(
-          job, null, new PlatformException("No friend", 400, "40184001", "", true, null));
+          job, null, new PlatformException("Ordinary error", 400, "11253", "", true, null));
       assertEquals(profile, directory.find(identity).orElseThrow());
+      observer.after(job, null, new PlatformException("No friend", 400, "40184001", "", true, null));
+      assertTrue(directory.find(identity).isEmpty());
+      assertThrows(PlatformException.class, () -> observer.check(new OutboundQueue.Job(
+          "send", bot, "p", "POST", "/v2/users/opaque%2Fuser/messages", Map.of(), Map.of(),
+          null, null, Map.of(), Map.of(), 0)));
+      directory.observe(new QqEventCodec().normalize(bot,
+          Map.of("t", "FRIEND_ADD", "d", Map.of("openid", "opaque/user"))));
+      assertFalse(directory.unavailable(identity));
     }
   }
 
   @Test
-  void groupReadLimitsUseIndependentSecondAndMinuteWindows() throws Exception {
+  void groupReadLimitsUseIndependentSecondWindows() throws Exception {
     var tick = new AtomicLong(Instant.parse("2026-11-17T00:00:00Z").toEpochMilli());
     var clock =
         new Clock() {
@@ -144,10 +208,6 @@ class PlatformNovemberUpdateTest {
         });
         assertThrows(TimeoutException.class, () -> next.get(100, TimeUnit.MILLISECONDS));
         tick.addAndGet(1000);
-        if (endpoint.equals("bot_state")) {
-          assertThrows(TimeoutException.class, () -> next.get(100, TimeUnit.MILLISECONDS));
-          tick.addAndGet(59000);
-        }
         assertTrue(next.get(3, TimeUnit.SECONDS));
       }
     }

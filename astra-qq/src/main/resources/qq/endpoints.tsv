@@ -47,12 +47,12 @@ v2_users_user_openid_messages_message_id.delete	DELETE	/v2/users/{user_openid}/m
 v2_users_user_openid_messages.post	POST	/v2/users/{user_openid}/messages	发送单聊消息	https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html
 v2_users_user_openid_stream_messages.post	POST	/v2/users/{user_openid}/stream_messages	流式发送单聊消息	https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_stream_messages.post.html
 get_guild_api_permission	GET	/guilds/{guild_id}/api_permission	获取机器人在频道可用权限列表	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/api_permissions/get_guild_api_permission.html
-delete_guild_announces	DELETE	/guilds/{guild_id}/announces/{message_id}	删除频道公告	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/announces/delete_guild_announces.html
+delete_guild_announces	DELETE	/guilds/{guild_id}/announces/{message_id}	删除频道公告【已下线】	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/announces/delete_guild_announces.html
 post_api_permission_demand	POST	/guilds/{guild_id}/api_permission/demand	发送机器人在频道接口权限的授权链接	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/api_permissions/post_api_permission_demand.html
 audio_control	POST	/channels/{channel_id}/audio	音频控制	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/audio/audio_control.html
 delete_mic	DELETE	/channels/{channel_id}/mic	机器人下麦	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/audio/delete_mic.html
 delete_thread	DELETE	/channels/{channel_id}/threads/{thread_id}	删除帖子	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/delete_thread.html
-post_guild_announces	POST	/guilds/{guild_id}/announces	创建频道公告	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/announces/post_guild_announces.html
+post_guild_announces	POST	/guilds/{guild_id}/announces	创建频道公告【已下线】	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/announces/post_guild_announces.html
 put_mic	PUT	/channels/{channel_id}/mic	机器人上麦	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/audio/put_mic.html
 get_threads_list	GET	/channels/{channel_id}/threads	获取帖子列表	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/get_threads_list.html
 get_thread	GET	/channels/{channel_id}/threads/{thread_id}	获取帖子详情	https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/get_thread.html

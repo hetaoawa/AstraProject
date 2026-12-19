@@ -21,6 +21,16 @@ class ProtocolContractTest {
   @TempDir Path temp;
 
   @Test
+  void onlyEightDigitServerCodesAreRetryable() {
+    for (String code : List.of("50000000", "50055007", "59999999"))
+      assertTrue(QqErrorCodes.server(code));
+    for (String code : List.of("", "500", "49999999", "60000000", "5000000", "500000000",
+        "5000000x", "50000000 ", "40011027", "429"))
+      assertFalse(QqErrorCodes.server(code));
+    assertEquals("40011027", QqErrorCodes.code(Map.of("err_code", 40011027, "code", 50000000)));
+  }
+
+  @Test
   void officialEd25519ChallengeAndRawBytes() {
     var signature = new WebhookSignature("DG5g3B4j9X2KOErG");
     String timestamp = "1725442341", token = "Arq0D5A61EgUu4OxUvOp";

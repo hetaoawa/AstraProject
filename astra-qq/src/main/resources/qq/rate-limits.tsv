@@ -14,7 +14,7 @@ v2_groups_group_id_upload_part_finish.post	10	1000	0	接口频率限制 10 QPS
 v2_groups_group_id_upload_prepare.post	10	1000	0	接口频率限制 10 QPS
 v2_groups_group_openid_approval_join_request_member_openid.post	60	60000	0	接口频率限制 60 QPM
 v2_groups_group_openid_batch_remove_members.post	30	60000	0	接口频率限制 30 QPM
-v2_groups_group_openid_bot_state.get	30	60000	0	接口频率限制 30 QPM
+v2_groups_group_openid_bot_state.get	30	1000	0	接口频率限制 30 QPS
 v2_groups_group_openid_files.post	50	1000	0	接口频率限制 50 QPS
 v2_groups_group_openid_announces.get	30	1000	0	接口频率限制 30 QPS
 v2_groups_group_openid_info.get	30	1000	0	接口频率限制 30 QPS

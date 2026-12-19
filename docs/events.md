@@ -19,6 +19,8 @@
 | `GROUP_BOT_PERMISSION_CHANGE` | `GroupBotPermissionChange` | `changes` 中每项的 `permission` 和 `enabled` |
 | `GROUP_MEMBER_ROLE_CHANGE` | `GroupMemberRoleChange` | `memberRole`、`previousMemberRole`、`adminPermissions` |
 
+2026-12-18 起，`GROUP_MSG_RECEIVE` 和 `GROUP_MSG_REJECT` 合并至 `GROUP_BOT_RECV_SCOPE_CHANGE`。旧事件仅兼容历史解码，不能用于事件 ID 回复。新通知支持群聊被动回复。
+
 角色通知同时提供 `memberChange()`，类型为 `UPDATED`，目标和操作人分别取自 `member_openid`、`op_member_openid`。目录只更新成员关系中的非空角色，已离群成员保持离群。前三类通知和机器人自身角色变更使该群的机器人状态缓存失效，禁言快照保留。旧队列重放从原始字段补齐载荷，保留事件键、时间和 actor。
 
 ## 事件类型

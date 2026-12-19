@@ -194,8 +194,9 @@ public final class AstraRuntime implements DisposableBean {
                 throw new IllegalStateException("Runtime database lease lost; restart required");
               directory.observe(event);
               outbound.observe(event);
-              apiObservations.observe(event);
+              // Invalidate older switch responses before publishing the notice to the directory.
               apis.get(event.data().bot()).limits().observe(event);
+              apiObservations.observe(event);
               history.observe(event);
               groupDirectory.observe(event);
             },

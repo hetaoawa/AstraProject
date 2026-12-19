@@ -85,7 +85,7 @@ final class GroupDirectory implements Directory {
   }
 
   private CompletableFuture<Optional<Profile>> refresh(Identity id, boolean force) {
-    if (cache.isGroupDissolved(id)) return CompletableFuture.completedFuture(Optional.empty());
+    if (cache.unavailable(id)) return CompletableFuture.completedFuture(Optional.empty());
     if (!force) {
       var cached = cache.find(id);
       if (!due(id, cached)) return CompletableFuture.completedFuture(cached);
@@ -133,7 +133,7 @@ final class GroupDirectory implements Directory {
 
   private void failed(Identity id, CompletableFuture<Optional<Profile>> result, Throwable error) {
     try {
-      if (cache.isGroupDissolved(id)) {
+      if (cache.unavailable(id)) {
         retryAfter.remove(id);
         inFlight.remove(id, result);
         result.complete(Optional.empty());

@@ -12,11 +12,12 @@
 | 自动复用被动 ID | `messaging().send(chat, body)`，见 [自动使用被动回复](messages.md#自动使用被动回复) | 单聊和已确认全量模式的群可借用同会话 ID，不扣主动额度，仍计入发送接口频率 |
 | 群消息私聊回复 | `messaging().replyPrivately(groupEvent, userOpenid, body)`，见 [群消息私聊回复](messages.md#群消息私聊回复) | 仅原群消息发送者且为好友，与群内发送共用该条消息的时效和回复次数 |
 | 主动消息、互动召回与限速 | `messaging().send`；单聊 Map 可指定 `is_wakeup=true` | 主动群聊每群、单聊每用户分别为 1000 条/日，另有每分钟、每秒限制；互动召回需存在有效互动，见 [完整配额规则](rate-limits.md) |
+| 单聊自动建议和流式消息 | `withSuggestionTexts`、`api().streamMessage` | 普通文本、Markdown 或状态 20 的流式消息支持 1～3 条建议，见[消息说明](messages.md#自动建议) |
 | 文本、Markdown、富媒体和图文卡片 | `MessagePayload.text`、`markdown`、`media`、`card`，见 [请求示例](messages.md#常用请求) | 富媒体先上传获取 `file_info`；图文卡片使用 `msg_type=8`，标题 1～50 字、描述 1～200 字、HTTPS 地址最长 1024 字符；频道另有 Embed、Ark 等格式 |
 | 群内 @全体成员 | 在文本或 Markdown 中加入 `<qqbot-at-everyone />` | 需要群管理员权限；同一机器人、环境、群每天最多尝试 1 次，主动和被动共享次数 |
 | 可复用的 Markdown 图片素材 | `api().call` 调用 `/v2/media-images` 相关操作，见 [素材图片说明](messages.md#图文卡片群通知与素材图片) | 先申请、PUT 上传、完成上传，再引用 `qqbot-media://`；单图不超过 10MB，支持 png/jpeg/gif/webp；平台数量与有效期仍需遵守 |
 | 引用、并行和合并记录 | `Message.content()`、`Message.displayText()` | `msgid` 和引用索引不同；`message_reference` 需显式提供；未知格式保留原文，TMP 索引后续能否引用由平台决定 |
-| 消息撤回 | `messaging().recall(chat, messageId)` | 只能在平台允许的时间与权限范围内撤回机器人消息；框架不会自动重试，见 [消息与平台请求](messages.md) |
+| 消息撤回 | `messaging().recall(chat, messageId)` | 只能在平台允许的时间与权限范围内撤回机器人消息；服务端错误不会自动重试，见 [消息与平台请求](messages.md) |
 | 群管理与其他平台接口 | `api().moderation()`、`api().call()`、`api().raw()` | 可用 `listAnnouncements` 分页读取群公告和入群须知，`botState` 查询本群管理员权限。接口目录有 99 个操作 ID；移除成员单次最多 20 人，不再携带拉黑选项；`kickAndBlacklist` 分两步执行，需检查部分失败，见 [群管理用法](messages.md#常用请求) |
 | 单聊用户资料查询 | `api().userInfo(userOpenid)`，见 [查询用户资料](messages.md#查询单聊用户资料) | 每机器人环境合计 10 次/秒；必须有好友关系，否则返回 `40184001`；返回昵称、头像、union 标识和主动推送开关，成功后更新本地资料 |
 | 用户、群资料与成员关系 | `directory().find`、`search`、`members`、`relationships` | 返回已观察到的本地资料，不能当作完整成员列表；群名片按群保存，群角色不会覆盖全局资料 |
@@ -40,7 +41,7 @@ context.messaging().reply(event, MessagePayload.text("收到"));
 context.messaging().send(event.chat(), MessagePayload.text("处理完成"));
 ```
 
-两种方式共享每个 ID 的回复次数。记录、序号和到期时间保存在数据库，重复推送不会重置，多个插件也不会各获得一份额度。`send` 优先选最新的可用 ID，排队失效后重新选择，没有候选时改走主动发送。显式回复仍使用指定的 ID。更换 ID、失败、取消或结果不明时，已预留的次数不会返还。
+两种方式共享每个 ID 的回复次数。记录、序号和到期时间保存在数据库，重复推送不会重置，多个插件也不会各获得一份额度。`send` 优先选最新的可用 ID，首次发送前本地失效可重选，没有候选时尝试主动发送。主动开关关闭或当天额度耗尽时仅允许合法被动回复。平台拒绝后不更换 ID，重试范围见[接口限速与配额](rate-limits.md)。显式回复仍使用指定的 ID。更换 ID、失败、取消或结果不明时，已预留的次数不会返还。
 
 `PlatformApi.raw`、`call` 不自动选择 ID。用这两个入口对群聊或单聊发送普通消息，并提供 `msg_id` 时，框架会校验同会话归属并分配序号。群消息回复私聊使用 `replyPrivately`。频道与频道私信需要按各自规则发送。每个接口的频率、主动额度、每日配额、冷却和自定义预算见 [接口限速与配额](rate-limits.md)。
 

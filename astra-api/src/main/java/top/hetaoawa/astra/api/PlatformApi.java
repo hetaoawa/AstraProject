@@ -6,6 +6,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 public interface PlatformApi {
+  default CompletionStage<ApiResponse> streamMessage(String userOpenid, C2cStreamChunk chunk) {
+    return call("v2_users_user_openid_stream_messages.post", Map.of("user_openid", userOpenid),
+        Map.of(), chunk);
+  }
+
   /** Queries the user's C2C profile; the platform requires an existing friend relationship. */
   default CompletionStage<UserInfo> userInfo(String userOpenid) {
     if (userOpenid == null || userOpenid.isBlank())

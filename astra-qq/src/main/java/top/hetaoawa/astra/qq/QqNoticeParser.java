@@ -13,6 +13,7 @@ public final class QqNoticeParser {
           case "CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE" -> NoticePayload.Channel.class;
           case "FRIEND_ADD", "FRIEND_DEL" -> NoticePayload.Friend.class;
           case "C2C_MSG_RECEIVE", "C2C_MSG_REJECT" -> NoticePayload.C2cPermission.class;
+          // GROUP_MSG_RECEIVE/REJECT merged into GROUP_BOT_RECV_SCOPE_CHANGE on 2026-12-18.
           case "GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "GROUP_MSG_RECEIVE", "GROUP_MSG_REJECT" ->
               NoticePayload.GroupBotState.class;
           case "GROUP_BOT_PROACTIVE_MSG_CHANGE" -> NoticePayload.GroupBotProactiveMsgChange.class;

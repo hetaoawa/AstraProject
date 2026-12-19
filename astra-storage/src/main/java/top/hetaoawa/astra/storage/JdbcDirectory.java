@@ -7,6 +7,7 @@ import top.hetaoawa.astra.api.*;
 import top.hetaoawa.astra.core.*;
 
 public final class JdbcDirectory implements Directory, ObservationStore {
+  private static final String LOST_SOURCE = "API:RELATION_LOST";
   private static final String DISSOLVED_SOURCE = "API:GROUP_DISSOLVED";
   private static final int PROFILE_CACHE_CAPACITY = 10_000;
   private static final int MEMBER_CACHE_CAPACITY = 20_000;
@@ -78,7 +79,7 @@ public final class JdbcDirectory implements Directory, ObservationStore {
   }
 
   public Optional<Profile> find(Identity id) {
-    return stored(id).filter(p -> !DISSOLVED_SOURCE.equals(p.source()));
+    return stored(id).filter(p -> !excluded(p));
   }
 
   private static int lockIndex(Identity id) {
@@ -119,13 +120,21 @@ public final class JdbcDirectory implements Directory, ObservationStore {
     return storedEntry(id).map(CachedProfile::profile);
   }
 
+  private static boolean excluded(Profile profile) {
+    return DISSOLVED_SOURCE.equals(profile.source()) || LOST_SOURCE.equals(profile.source());
+  }
+
+  public boolean unavailable(Identity id) {
+    return stored(id).map(JdbcDirectory::excluded).orElse(false);
+  }
+
   public boolean isGroupDissolved(Identity id) {
     return id.type() == EntityType.GROUP
         && stored(id).map(p -> DISSOLVED_SOURCE.equals(p.source())).orElse(false);
   }
 
-  private boolean isGroupDissolved(ChatRef chat) {
-    return chat.scene() == Scene.GROUP && isGroupDissolved(groupIdentity(chat));
+  private boolean groupUnavailable(ChatRef chat) {
+    return chat.scene() == Scene.GROUP && unavailable(groupIdentity(chat));
   }
 
   private static Identity groupIdentity(ChatRef chat) {
@@ -136,17 +145,41 @@ public final class JdbcDirectory implements Directory, ObservationStore {
   public void dissolveGroup(Identity id) {
     if (id.type() != EntityType.GROUP || !id.kind().equals("group_openid"))
       throw new IllegalArgumentException("Expected group_openid group identity");
+    clearRelation(id, DISSOLVED_SOURCE);
+  }
+
+  // Only in-flight requests retain a generation. Recovery and loss detach the current generation.
+  private final Map<Identity, Set<String>> relationRequests = new HashMap<>();
+
+  public synchronized void trackRelation(Identity id, String request) {
+    relationRequests.computeIfAbsent(id, ignored -> new HashSet<>()).add(request);
+  }
+
+  public synchronized void settleRelation(Identity id, String request, Runnable current) {
+    var generation = relationRequests.get(id);
+    if (generation == null || !generation.remove(request)) return;
+    if (generation.isEmpty()) relationRequests.remove(id);
+    current.run();
+  }
+
+  public void loseRelation(Identity id) {
+    clearRelation(id, LOST_SOURCE);
+  }
+
+  private synchronized void clearRelation(Identity id, String marker) {
+    relationRequests.remove(id);
     var lock = identityLocks[lockIndex(id)];
     lock.lock();
     try {
-      dissolveGroupLocked(id);
+      if (!isGroupDissolved(id)) clearRelationLocked(id, marker);
     } finally {
       lock.unlock();
     }
   }
 
-  private void dissolveGroupLocked(Identity id) {
-    String groupChatKey = new ChatRef(id.bot(), Scene.GROUP, id.value(), "").key();
+  private void clearRelationLocked(Identity id, String marker) {
+    Scene scene = id.type() == EntityType.GROUP ? Scene.GROUP : Scene.C2C;
+    String chatKey = new ChatRef(id.bot(), scene, id.value(), "").key();
     var oldEntry = storedEntry(id);
     long now = System.currentTimeMillis();
     long first = oldEntry.map(e -> e.profile().firstSeen().toEpochMilli()).orElse(now);
@@ -163,38 +196,40 @@ public final class JdbcDirectory implements Directory, ObservationStore {
                 id.bot().key(),
                 id.type().name(),
                 JsonSupport.write(id),
-                DISSOLVED_SOURCE,
+                marker,
                 first,
                 last);
           else
             db.jdbc.update(
                 "UPDATE astra_profiles SET fields_json='{}',display_name='',source=?,"
                     + "last_seen=?,complete_flag=0 WHERE identity_key=?",
-                DISSOLVED_SOURCE,
+                marker,
                 last,
                 id.key());
-          db.jdbc.update("DELETE FROM astra_members WHERE chat_key=?", groupChatKey);
+          db.jdbc.update("DELETE FROM astra_reply_contexts WHERE chat_key=? AND rejected=0", chatKey);
+          db.jdbc.update("DELETE FROM astra_group_reply_policy WHERE chat_key=?", chatKey);
+          db.jdbc.update("DELETE FROM astra_members WHERE chat_key=?", chatKey);
           db.jdbc.update("DELETE FROM astra_union_links WHERE identity_key=?", id.key());
         });
-    Profile dissolved =
+    Profile cleared =
         new Profile(
             id,
             Map.of(),
-            DISSOLVED_SOURCE,
+            marker,
             Instant.ofEpochMilli(first),
             Instant.ofEpochMilli(last),
             false);
-    profileCache.put(id.key(), new CachedProfile(dissolved, "", last));
+    profileCache.put(id.key(), new CachedProfile(cleared, "", last));
     unionCache.remove(id.key());
     synchronized (memberCache) {
-      memberCache.values().removeIf(m -> groupChatKey.equals(m.chatKey()));
+      memberCache.values().removeIf(m -> chatKey.equals(m.chatKey()));
     }
   }
 
   public Page<Profile> search(BotId bot, EntityType type, String name, int offset, int limit) {
     validatePage(offset, limit);
-    var args = new ArrayList<Object>(List.of(bot.key(), type.name(), DISSOLVED_SOURCE));
-    String sql = "SELECT * FROM astra_profiles WHERE bot_key=? AND entity_type=? AND source<>?";
+    var args = new ArrayList<Object>(List.of(bot.key(), type.name(), DISSOLVED_SOURCE, LOST_SOURCE));
+    String sql = "SELECT * FROM astra_profiles WHERE bot_key=? AND entity_type=? AND source NOT IN (?,?)";
     if (name != null && !name.isBlank()) {
       sql += " AND display_name LIKE ? ESCAPE '#'";
       args.add(
@@ -213,7 +248,7 @@ public final class JdbcDirectory implements Directory, ObservationStore {
 
   public Page<Profile> members(ChatRef chat, int offset, int limit) {
     validatePage(offset, limit);
-    if (isGroupDissolved(chat)) return new Page<>(List.of(), offset, limit, false);
+    if (groupUnavailable(chat)) return new Page<>(List.of(), offset, limit, false);
     return page(
         db.jdbc.query(
             "SELECT p.* FROM astra_profiles p JOIN astra_members m ON p.identity_key=m.member_key"
@@ -229,7 +264,7 @@ public final class JdbcDirectory implements Directory, ObservationStore {
 
   public Page<MemberRelation> relationships(ChatRef chat, boolean inactive, int offset, int limit) {
     validatePage(offset, limit);
-    if (isGroupDissolved(chat)) return new Page<>(List.of(), offset, limit, false);
+    if (groupUnavailable(chat)) return new Page<>(List.of(), offset, limit, false);
     return page(
         db.jdbc.query(
             "SELECT * FROM astra_members WHERE chat_key=?"
@@ -253,7 +288,7 @@ public final class JdbcDirectory implements Directory, ObservationStore {
 
   public Page<Profile> related(Identity id, int offset, int limit) {
     validatePage(offset, limit);
-    if (isGroupDissolved(id)) return new Page<>(List.of(), offset, limit, false);
+    if (unavailable(id)) return new Page<>(List.of(), offset, limit, false);
     var policy = policies.get(id.bot());
     if (policy == null
         || !policy.unionEnabled()
@@ -370,6 +405,12 @@ public final class JdbcDirectory implements Directory, ObservationStore {
       boolean weak) {
     var oldEntry = storedEntry(id);
     var old = oldEntry.map(CachedProfile::profile);
+    if (memberOf != null && groupUnavailable(memberOf)) return;
+    if (old.map(p -> LOST_SOURCE.equals(p.source())).orElse(false)) {
+      boolean recovered = id.type() == EntityType.GROUP ? source.equals("GROUP_ADD_ROBOT")
+          : source.equals("FRIEND_ADD") || source.equals("C2C_MESSAGE_CREATE");
+      if (!recovered) return;
+    }
     if (old.map(p -> DISSOLVED_SOURCE.equals(p.source())).orElse(false)) return;
     Map<String, Object> merged =
         new LinkedHashMap<>(old.map(Profile::fields).orElse(Map.of()));
@@ -393,6 +434,8 @@ public final class JdbcDirectory implements Directory, ObservationStore {
               && v != null
               && (!(v instanceof String s) || !s.isBlank())
               && (old.isEmpty()
+                  // User switch responses and notices are ordered by ApiObservations, not lastSeen.
+                  || (id.type() == EntityType.USER && k.equals("allow_proactive_msg"))
                   || !observed.isBefore(old.get().lastSeen())
                   || !merged.containsKey(k))) merged.put(k, v);
         });
@@ -423,7 +466,7 @@ public final class JdbcDirectory implements Directory, ObservationStore {
             : null;
     boolean unionNeedsWrite = nextUnion != null && !nextUnion.equals(unionCache.get(id.key()));
 
-    boolean trackMember = memberOf != null && !isGroupDissolved(memberOf);
+    boolean trackMember = memberOf != null;
     String relation = trackMember ? Keys.join(memberOf.key(), id.key()) : null;
     CachedMember cachedMember = trackMember ? memberCache.get(relation) : null;
     boolean mayUpdateMember = trackMember && !(weak && cachedMember != null && !cachedMember.active());
@@ -602,8 +645,26 @@ public final class JdbcDirectory implements Directory, ObservationStore {
     if (persistedMember[0] != null) memberCache.put(relation, persistedMember[0]);
   }
 
-  @SuppressWarnings("unchecked")
   public void observe(Event e) {
+    String type = e.data().platformType();
+    var chat = e.chat();
+    Identity recovered = null;
+    if (chat.scene() == Scene.GROUP && (type.equals("GROUP_ADD_ROBOT") || type.equals("GROUP_DEL_ROBOT")))
+      recovered = groupIdentity(chat);
+    else if (chat.scene() == Scene.C2C && (type.equals("FRIEND_ADD") || type.equals("C2C_MESSAGE_CREATE")))
+      recovered = new Identity(e.bot(), EntityType.USER, "user_openid", chat.id());
+    if (recovered == null) {
+      observeFields(e);
+      return;
+    }
+    synchronized (this) {
+      relationRequests.remove(recovered);
+      observeFields(e);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private void observeFields(Event e) {
     Map<String, Object> raw = e.data().raw();
     String type = e.data().platformType();
     Instant time = e.data().occurredAt();

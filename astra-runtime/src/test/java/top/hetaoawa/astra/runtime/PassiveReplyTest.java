@@ -9,6 +9,7 @@ import java.nio.file.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.ToIntFunction;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -158,7 +159,11 @@ class PassiveReplyTest {
       assertThrows(
           ExecutionException.class,
           () -> await(messaging.replyPrivately(source, "different", MessagePayload.text("reply"))));
-      await(messaging.replyPrivately(source, "recipient", MessagePayload.text("reply")));
+      var suggested = MessagePayload.text("reply").withSuggestionTexts(List.of("next"));
+      var invalid = assertThrows(ExecutionException.class, () -> await(messaging.reply(source, suggested)));
+      assertInstanceOf(IllegalArgumentException.class, invalid.getCause());
+      await(messaging.replyPrivately(source, "recipient", suggested));
+      assertEquals(List.of(Map.of("text", "next")), requests.getFirst().get("suggest_prompt"));
       assertEquals(1, requests.size());
       assertEquals("/v2/users/recipient/messages", requests.getFirst().get("_path"));
       assertEquals(1, requests.getFirst().get("msg_seq"));
@@ -301,7 +306,7 @@ class PassiveReplyTest {
     for (int i = 0; i < 2; i++) {
       try (var db = new JdbcDatabase("sqlite", url, "", "")) {
         assertEquals(
-            8, db.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
+            9, db.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
         assertEquals(
             1,
             db.jdbc.queryForObject(
@@ -567,38 +572,209 @@ class PassiveReplyTest {
   @Test
   void automaticSendTriesOtherIdsAndThenActiveWhenQqRejectsTheReply() throws Exception {
     var requests = new CopyOnWriteArrayList<Map<String, Object>>();
-    var server =
-        server(
-            requests,
-            request ->
-                switch (Objects.toString(request.get("msg_id"), "")) {
-                  case "newest" -> 40034005;
-                  case "older" -> "fallback".equals(request.get("content")) ? 40034128 : 0;
-                  default -> 0;
-                });
+    var after = new AtomicInteger();
+    var server = server(requests, request -> switch (request.get("content").toString()) {
+      case "explicit expired" -> 40034005;
+      case "explicit quota" -> 40034128;
+      case "try older" -> "newest".equals(request.get("msg_id")) ? 40034005
+          : requests.size() == 4 ? 50000001 : 0;
+      default -> request.containsKey("msg_id") ? 40034128 : 0;
+    });
     try (var db = database("qq-rejected");
-        var queue = queue(db, server, "")) {
+        var queue = guardedQueue(db, server, null, (job, result, failure) -> after.incrementAndGet())) {
       var now = Instant.now();
       var newest = message("GROUP_MESSAGE_CREATE", "newest", now, "");
       queue.observe(message("GROUP_MESSAGE_CREATE", "older", now.minusSeconds(5), ""));
       queue.observe(newest);
       var messaging = new QqMessaging("plugin", bot, queue);
+      for (String text : List.of("explicit expired", "explicit quota")) {
+        var failure = assertThrows(ExecutionException.class,
+            () -> await(messaging.reply(newest, MessagePayload.text(text))));
+        assertEquals(text.endsWith("expired") ? "40034005" : "40034128",
+            assertInstanceOf(PlatformException.class, failure.getCause()).code());
+      }
+      assertEquals(2, requests.size());
       await(messaging.send(newest.chat(), MessagePayload.text("try older")));
-      assertEquals("newest", requests.get(0).get("msg_id"));
-      assertEquals("older", requests.get(1).get("msg_id"));
-      await(messaging.send(newest.chat(), MessagePayload.text("fallback")));
+      assertEquals(3, after.get());
       assertEquals("newest", requests.get(2).get("msg_id"));
       assertEquals("older", requests.get(3).get("msg_id"));
-      assertEquals(5, requests.size());
+      assertEquals(1, requests.get(3).get("msg_seq"));
+      assertEquals(requests.get(3), requests.get(4));
+      await(messaging.send(newest.chat(), MessagePayload.text("fallback")));
+      assertEquals(4, after.get());
+      assertEquals(7, requests.size());
+      assertEquals("older", requests.get(5).get("msg_id"));
       assertFalse(requests.getLast().containsKey("msg_id"));
       assertFalse(requests.getLast().containsKey("msg_seq"));
-      var failure =
-          assertThrows(
-              ExecutionException.class,
-              () -> await(messaging.reply(newest, MessagePayload.text("explicit"))));
-      assertEquals(
-          "40034005", assertInstanceOf(PlatformException.class, failure.getCause()).code());
-      assertEquals(6, requests.size());
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  private OutboundQueue guardedQueue(JdbcDatabase db, HttpServer server, OutboundLimits limits,
+      OutboundQueue.Observer observer) {
+    var credentials = new BotCredentials(bot, "secret",
+        URI.create("http://127.0.0.1:" + server.getAddress().getPort()), Duration.ofSeconds(3));
+    var api = new DirectQqApi(credentials, new RouteCatalog(), limits);
+    return new OutboundQueue(new MemoryEventQueue(List.of(new BotPolicy(bot, 1, 10, "", false))),
+        new JdbcOutboundStore(db), Map.of(bot, api), observer);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"40034105,true", "40054013,false", "40034145,false", "40034146,true",
+      "40034101,true", "40054003,true", "40054004,false", "40184001,false", "40181001,false"})
+  void rejectedReplyCannotBypassTargetBlock(int code, boolean group) throws Exception {
+    var requests = new CopyOnWriteArrayList<Map<String, Object>>();
+    try (var db = database("blocked")) {
+      var limits = new OutboundLimits(bot, new RouteCatalog(), OutboundLimits.Policy.defaults(),
+          new JdbcQuotaStore(db));
+      var observations = new ApiObservations(
+          new JdbcDirectory(db, List.of(new BotPolicy(bot, 1, 10, "", false))), new JdbcHistory(db, false));
+      var server = server(requests, request -> {
+        var other = new OutboundQueue.Job("other", bot, "plugin", "POST", (String) request.get("_path"),
+            Map.of(), Map.of(), null, null, Map.of(), Map.of(), 0);
+        observations.starting(other);
+        observations.after(other, null, new PlatformException("blocked", 400, String.valueOf(code), "", true, null));
+        limits.feedback("POST", (String) request.get("_path"), Map.of(), 400, Map.of(),
+            Map.of("err_code", code), false);
+        return 40034005;
+      });
+      try (var queue = guardedQueue(db, server, limits, observations)) {
+        var source = message(group ? "GROUP_MESSAGE_CREATE" : "C2C_MESSAGE_CREATE", "only", Instant.now(), "");
+        queue.observe(source);
+        var messaging = new QqMessaging("plugin", bot, queue);
+        var error = assertThrows(ExecutionException.class,
+            () -> await(messaging.send(source.chat(), MessagePayload.text("blocked"))));
+        String expected = switch (code) {
+          case 40034105, 40054013 -> "ACTIVE_MESSAGE_DISABLED";
+          case 40034145, 40034146 -> "ACTIVE_DAILY_LIMIT";
+          default -> "RELATION_UNAVAILABLE";
+        };
+        assertEquals(expected, assertInstanceOf(PlatformException.class, error.getCause()).code());
+        assertEquals(1, requests.size());
+        assertEquals("only", requests.getFirst().get("msg_id"));
+      } finally {
+        server.stop(0);
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true,2", "false,3"})
+  void failoverStopsAfterServerUncertaintyOrCandidateLimit(boolean uncertain, int expected) throws Exception {
+    var requests = new CopyOnWriteArrayList<Map<String, Object>>();
+    var server = server(requests, request -> uncertain && requests.size() == 1 ? 50000001 : 40034005);
+    var after = new AtomicInteger();
+    try (var db = database("bounded");
+        var queue = guardedQueue(db, server, null, (job, result, failure) -> after.incrementAndGet())) {
+      var now = Instant.now();
+      var source = message("GROUP_MESSAGE_CREATE", "first", now, "");
+      for (int i = 1; i <= 4; i++)
+        queue.observe(message("GROUP_MESSAGE_CREATE", "id" + i, now.minusSeconds(i), ""));
+      queue.observe(source);
+      var messaging = new QqMessaging("plugin", bot, queue);
+      assertThrows(ExecutionException.class,
+          () -> await(messaging.send(source.chat(), MessagePayload.text("bounded"))));
+      assertEquals(expected, requests.size());
+      assertEquals(uncertain ? 1 : expected, requests.stream().map(r -> r.get("msg_id")).distinct().count());
+      assertEquals(1, after.get());
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"C2C_MESSAGE_CREATE,40034128", "GROUP_MESSAGE_CREATE,40034005"})
+  void rejectedContextSurvivesCleanupRestartAndRedelivery(String type, int code) throws Exception {
+    var requests = new CopyOnWriteArrayList<Map<String, Object>>();
+    var server = server(requests, r -> r.containsKey("msg_id") ? code : 0);
+    var source = message(type, "A", Instant.now().minusSeconds(600), "");
+    try {
+      long expiry;
+      try (var db = database("redelivery"); var queue = queue(db, server, "")) {
+        queue.observe(source);
+        expiry = db.jdbc.queryForObject("SELECT expires_at FROM astra_reply_contexts", Long.class);
+        await(new QqMessaging("plugin", bot, queue).send(source.chat(), MessagePayload.text("first")));
+        new JdbcOutboundStore(db).cleanup(0);
+      }
+      try (var db = database("redelivery"); var queue = queue(db, server, "")) {
+        queue.observe(source);
+        var store = new JdbcOutboundStore(db);
+        assertEquals(expiry, db.jdbc.queryForObject("SELECT expires_at FROM astra_reply_contexts", Long.class));
+        assertEquals(1, db.jdbc.queryForObject("SELECT next_seq FROM astra_reply_contexts WHERE rejected=1", Integer.class));
+        assertThrows(PlatformException.class, () -> store.checkReply(source.chat().key(), "A", System.currentTimeMillis()));
+        await(new QqMessaging("plugin", bot, queue).send(source.chat(), MessagePayload.text("again")));
+        assertEquals(3, requests.size());
+        assertEquals("A", requests.getFirst().get("msg_id"));
+        assertEquals(1, requests.getFirst().get("msg_seq"));
+        assertFalse(requests.get(1).containsKey("msg_id"));
+        assertFalse(requests.get(2).containsKey("msg_id"));
+      }
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+  void rejectedReplySurvivesRelationLossInEitherOrder(boolean group, boolean lossFirst)
+      throws Exception {
+    var requests = new CopyOnWriteArrayList<Map<String, Object>>();
+    String type = group ? "GROUP_MESSAGE_CREATE" : "C2C_MESSAGE_CREATE";
+    var source = message(type, "A", Instant.now().minusSeconds(600), "");
+    var target = group ? new Identity(bot, EntityType.GROUP, "group_openid", "group")
+        : new Identity(bot, EntityType.USER, "user_openid", "user");
+    var policies = List.of(new BotPolicy(bot, 1, 10, "", false));
+    long expiry;
+    try (var db = database("relation")) {
+      var directory = new JdbcDirectory(db, policies);
+      var server = server(requests, request -> {
+        if (!request.containsKey("msg_id")) return group ? 40034101 : 40054004;
+        if (lossFirst) directory.loseRelation(target);
+        return group ? 40034005 : 40034128;
+      });
+      try (var queue = guardedQueue(db, server, null,
+          new ApiObservations(directory, new JdbcHistory(db, false)))) {
+        queue.observe(source);
+        expiry = db.jdbc.queryForObject("SELECT expires_at FROM astra_reply_contexts", Long.class);
+        var messaging = new QqMessaging("plugin", bot, queue);
+        var failure = assertThrows(ExecutionException.class,
+            () -> await(messaging.send(source.chat(), MessagePayload.text("first"))));
+        assertEquals(lossFirst ? "RELATION_UNAVAILABLE" : group ? "40034101" : "40054004",
+            assertInstanceOf(PlatformException.class, failure.getCause()).code());
+        assertEquals(lossFirst ? 1 : 2, requests.size());
+        assertTrue(directory.unavailable(target));
+      } finally {
+        server.stop(0);
+      }
+    }
+    int before = requests.size();
+    assertEquals("A", requests.getFirst().get("msg_id"));
+    var server = server(requests);
+    try (var db = database("relation")) {
+      var directory = new JdbcDirectory(db, policies);
+      var observations = new ApiObservations(directory, new JdbcHistory(db, false));
+      try (var queue = guardedQueue(db, server, null, observations)) {
+        var recovered = new QqEventCodec().normalize(bot, Map.of("t",
+            group ? "GROUP_ADD_ROBOT" : "FRIEND_ADD", "d",
+            group ? Map.of("group_openid", "group") : Map.of("openid", "user")));
+        directory.observe(recovered);
+        observations.observe(recovered);
+        assertFalse(directory.unavailable(target));
+        queue.observe(source);
+        assertEquals(expiry, db.jdbc.queryForObject(
+            "SELECT expires_at FROM astra_reply_contexts WHERE rejected=1", Long.class));
+        var store = new JdbcOutboundStore(db);
+        assertNull(store.claimReply(source.chat().key(), "A", System.currentTimeMillis()));
+        var messaging = new QqMessaging("plugin", bot, queue);
+        await(messaging.send(source.chat(), MessagePayload.text("after recovery")));
+        assertFalse(requests.getLast().containsKey("msg_id"));
+        queue.observe(message(type, "B", Instant.now(), ""));
+        await(messaging.send(source.chat(), MessagePayload.text("fresh")));
+        assertEquals(before + 2, requests.size());
+        assertEquals("B", requests.getLast().get("msg_id"));
+        assertEquals(1, requests.getLast().get("msg_seq"));
+      }
     } finally {
       server.stop(0);
     }

@@ -85,9 +85,9 @@ var latest = context.directory().find(group, true);
 String name = latest.map(p -> (String) p.fields().get("name")).orElse("");
 ```
 
-强制刷新目前仅支持 `group_openid` 群身份，会等待平台响应，更新本地资料后返回；平台失败时抛出异常，不把旧资料作为刷新成功的结果。同一群的并发刷新共用正在进行的请求，不同机器人和环境分别处理。所有刷新请求均经过框架出站队列与限速。
+强制刷新目前仅支持 `group_openid` 群身份，会等待平台响应，更新本地资料后返回；普通失败时抛出异常，群解散或机器人已离群时返回空结果。同一群的并发刷新共用正在进行的请求，不同机器人和环境分别处理。所有刷新请求均经过框架出站队列与限速。
 
-自动刷新失败时保留旧资料并继续分发消息，5 分钟内不再自动重试该群；强制刷新不受此间隔限制。接口权限不足时，群名称仍可能缺失。这一接口获取的是群名称，不是成员在群内的昵称。
+普通刷新失败时保留旧资料并继续分发消息，5 分钟内不再自动重试该群；强制刷新不受此间隔限制。接口权限不足时，群名称仍可能缺失。这一接口获取的是群名称，不是成员在群内的昵称。
 
 群资料的 `Profile.fields()` 分别保存群主的 `owner_openid` 和 `owner_union_openid`。每次成功刷新都会移除本次缺失的群主标识。群关联只使用 `union_group_openid`。
 
@@ -95,7 +95,11 @@ String name = latest.map(p -> (String) p.fields().get("name")).orElse("");
 
 分片上传依次调用 `upload_prepare`、`uploadPart`、`upload_part_finish`。框架不根据平台 `upload_config` 自动重试分片。队列请求最大为 16 MiB，包含 Base64 编码开销，大文件应分片上传。
 
-流式单聊使用 `stream_messages` 操作 ID。插件保存首片返回的 `id`，按平台要求递增 `index`。发送限制见 [接口限速与配额](rate-limits.md)。
+单聊流式发送用 `api().streamMessage(userOpenid, chunk)`。用 `C2cStreamChunk.first("正文")` 创建首片，收到成功响应后用 `chunk.next(response, 20, "", suggestions)` 生成续片。首片序号为 0，后续序号严格递增并携带上一响应的 `id`。每个机器人仅在内存跟踪最近 8192 个开放流，重启后需重新开始。
+
+状态 1 可重复。无建议可用 10 结束，也可直接用 20 完成。需要建议时由 1 直接进入 20，或先发 11 再发 20。只有 20 可携带建议，10 和 20 之后都不能续发。
+
+机器人非群成员时清理群关系、成员和回复缓存，停止刷新，收到 `GROUP_ADD_ROBOT` 后恢复。好友失效时清理对应单聊关系并停止发送，收到 `FRIEND_ADD` 或新单聊消息后恢复。
 
 ## 会话与任务
 

@@ -17,6 +17,8 @@ final class ApiObservations implements OutboundQueue.Observer {
   private static final int GROUP_CACHE_CAPACITY = 4096;
   private final SequencedMap<Identity, GroupSnapshots> groups =
       new LinkedHashMap<>(128, 0.75f, true);
+  private final Map<String, Identity> relationRequests = new HashMap<>();
+  private final Map<String, Identity> userSettings = new HashMap<>();
   private final Map<String, SnapshotRead> snapshotReads = new HashMap<>();
 
   // Membership changes detach the entire slot. Setting changes detach only its state.
@@ -148,6 +150,16 @@ final class ApiObservations implements OutboundQueue.Observer {
   void observe(Event event) {
     observeReady(event);
     String type = event.data().platformType();
+    if (event.chat().scene() == Scene.C2C
+        && (type.equals("C2C_MSG_RECEIVE") || type.equals("C2C_MSG_REJECT"))) {
+      synchronized (groups) {
+        var user = new Identity(event.bot(), EntityType.USER, "user_openid", event.chat().id());
+        userSettings.values().removeIf(user::equals);
+        if (directory.find(user).isPresent())
+          directory.upsert(user, Map.of("allow_proactive_msg", type.equals("C2C_MSG_RECEIVE")),
+              type, Instant.now(), null, null, true);
+      }
+    }
     if (event.chat().scene() != Scene.GROUP) return;
     var key = group(event.bot(), event.chat().id());
     synchronized (groups) {
@@ -224,15 +236,24 @@ final class ApiObservations implements OutboundQueue.Observer {
   }
 
   private void trackSnapshot(OutboundQueue.Job job) {
+    var target = target(job);
+    if (target != null) {
+      synchronized (groups) {
+        directory.trackRelation(target, job.id());
+        if (relationRequests.putIfAbsent(job.id(), target) == null) {
+          if (job.method().equals("GET") && target.type() == EntityType.USER)
+            userSettings.put(job.id(), target);
+        }
+      }
+    }
     if (!job.method().equals("GET")) return;
     String[] path = job.path().split("/", -1);
     if (path.length == 5
         && groupPath(path)
         && (path[4].equals("restrict_chat_setting") || path[4].equals("bot_state"))) {
-      var key = group(job.bot(), URLDecoder.decode(path[3], StandardCharsets.UTF_8));
       synchronized (groups) {
         snapshotReads.computeIfAbsent(job.id(), ignored -> {
-          var slot = snapshots(key);
+          var slot = snapshots(target);
           if (path[4].equals("bot_state"))
             slot.generation.pendingRoles.put(job.id(), new HashSet<>());
           return new SnapshotRead(slot, slot.generation);
@@ -241,12 +262,39 @@ final class ApiObservations implements OutboundQueue.Observer {
     }
   }
 
+  private static Identity target(OutboundQueue.Job job) {
+    String[] path = job.path().split("/", -1);
+    if (path.length < 5 || !path[1].equals("v2") || path[3].isBlank()) return null;
+    String id = URLDecoder.decode(path[3].replace("+", "%2B"), StandardCharsets.UTF_8);
+    return switch (path[2]) {
+      case "groups" -> group(job.bot(), id);
+      case "users" -> new Identity(job.bot(), EntityType.USER, "user_openid", id);
+      default -> null;
+    };
+  }
+
+  public void checkRelation(ChatRef target) {
+    requireAvailable(target.scene() == Scene.GROUP ? group(target.bot(), target.id())
+        : new Identity(target.bot(), EntityType.USER, "user_openid", target.id()));
+  }
+
+  private void requireAvailable(Identity id) {
+    if (directory.unavailable(id))
+      throw new PlatformException("QQ relationship unavailable", 0, "RELATION_UNAVAILABLE", "", true, null);
+  }
+
+  public void check(OutboundQueue.Job job) {
+    if (!job.method().equals("POST")
+        || !job.path().matches("/v2/(groups|users)/[^/]+/(messages|stream_messages|files)")) return;
+    requireAvailable(target(job));
+    if (job.replySource() != null) checkRelation(job.replySource());
+  }
+
   public void starting(OutboundQueue.Job job) {
     trackSnapshot(job);
   }
 
   public void before(OutboundQueue.Job job) {
-    trackSnapshot(job);
     if (!history.enabled()) return;
     var event = outgoing(job, "outbound:" + job.id());
     if (event != null) {
@@ -255,35 +303,108 @@ final class ApiObservations implements OutboundQueue.Observer {
     }
   }
 
-  public void after(OutboundQueue.Job job, ApiResponse response, Throwable error) {
-    if (error != null) {
-      var cause = error;
-      while (cause instanceof CompletionException && cause.getCause() != null)
-        cause = cause.getCause();
-      synchronized (groups) {
-        var read = snapshotReads.remove(job.id());
-        if (read != null) read.generation().pendingRoles.remove(job.id());
-      }
-      if (cause instanceof PlatformException platform) observeError(job, platform.code());
-      String state =
-          cause instanceof PlatformException p && !p.outcomeKnown() ? "OUTCOME_UNKNOWN" : "FAILED";
-      history.status(Keys.join("outbound", job.id()), state);
-      return;
+  public void discard(OutboundQueue.Job job) {
+    synchronized (groups) {
+      var target = relationRequests.remove(job.id());
+      if (target != null) directory.settleRelation(target, job.id(), () -> {});
+      userSettings.remove(job.id());
+      var read = snapshotReads.remove(job.id());
+      if (read != null) read.generation().pendingRoles.remove(job.id());
     }
-    accept(job, response);
-    history.status(Keys.join("outbound", job.id()), "HTTP_ACCEPTED");
   }
 
-  private void observeError(OutboundQueue.Job job, String code) {
+  public void after(OutboundQueue.Job job, ApiResponse response, Throwable error) {
+    complete(job, response, error, true, false);
+  }
+
+  @Override
+  public void after(OutboundQueue.Job job, ApiResponse response, Throwable error,
+      OutboundLimits.SwitchRead setting) {
+    if (setting == null) after(job, response, error);
+    else setting.observe(current -> complete(job, response, error, current, true));
+  }
+
+  private void complete(OutboundQueue.Job job, ApiResponse response, Throwable error,
+      boolean currentSwitch, boolean sequenced) {
+    Throwable cause = error;
+    while (cause instanceof CompletionException && cause.getCause() != null)
+      cause = cause.getCause();
+    String state = cause == null ? "HTTP_ACCEPTED"
+        : cause instanceof CancellationException ? "CANCELLED"
+        : cause instanceof PlatformException p && !p.outcomeKnown() ? "OUTCOME_UNKNOWN" : "FAILED";
+    try {
+      synchronized (groups) {
+        var target = relationRequests.remove(job.id());
+        boolean staleSetting = target != null && target.type() == EntityType.USER
+            && job.method().equals("GET") && userSettings.remove(job.id()) == null;
+        String code = cause instanceof PlatformException p ? p.code() : null;
+        Runnable apply = () -> {
+          if (error != null) {
+            if (currentSwitch || !QqErrorCodes.USER_REJECTED.equals(code)
+                && !QqErrorCodes.GROUP_PROACTIVE_DISABLED.equals(code)) observeError(job, code, sequenced);
+          } else if (!staleSetting && (currentSwitch || !job.method().equals("GET")))
+            accept(job, response);
+        };
+        try {
+          // A late send still has its own history, but cannot invalidate a new relationship.
+          if (target == null || error == null && !job.method().equals("GET")) {
+            if (target != null) directory.settleRelation(target, job.id(), () -> {});
+            apply.run();
+          } else directory.settleRelation(target, job.id(), apply);
+        } finally {
+          var read = snapshotReads.remove(job.id());
+          if (read != null) read.generation().pendingRoles.remove(job.id());
+        }
+      }
+    } finally {
+      history.status(Keys.join("outbound", job.id()), state);
+    }
+  }
+
+  private void loseRelation(Identity target) {
+    directory.loseRelation(target);
+    groups.remove(target);
+  }
+
+  private void observeError(OutboundQueue.Job job, String code, boolean sequenced) {
     String[] path = job.path().split("/", -1);
+    var target = target(job);
+    if (target == null || code == null) return;
+    // Sequenced refusals invalidate cached values, not queries issued after the send.
+    if (QqErrorCodes.USER_REJECTED.equals(code) && target.type() == EntityType.USER) {
+      if (!sequenced) userSettings.values().removeIf(target::equals);
+      if (directory.find(target).isPresent())
+        directory.upsert(target, Map.of("allow_proactive_msg", false), "API:" + job.path(),
+            Instant.now(), null, null, true);
+    }
+    if (QqErrorCodes.GROUP_PROACTIVE_DISABLED.equals(code)) {
+      var slot = groups.get(target);
+      if (slot != null) {
+        if (sequenced) slot.generation.state = null;
+        else slot.generation = new StateGeneration();
+      }
+    }
+    if (target.type() == EntityType.USER) {
+      boolean lookup = job.method().equals("GET") && path.length == 5 && path[4].equals("info");
+      boolean send = job.method().equals("POST") && path.length == 5
+          && Set.of("messages", "files", "stream_messages").contains(path[4]);
+      if ((lookup || send) && (QqErrorCodes.NOT_FRIEND.contains(code)
+          || QqErrorCodes.MISSING.equals(code)
+          || QqErrorCodes.INVALID_QUERY.equals(code) && target.value().equals(job.query().get("user_id"))))
+        loseRelation(target);
+      return;
+    }
     if (!groupPath(path)) return;
+    if (QqErrorCodes.NOT_MEMBER.contains(code)) {
+      loseRelation(target);
+      return;
+    }
     // The same err_code is also returned when a member-level resource is missing.
-    if ("40011028".equals(code)
+    if (QqErrorCodes.MISSING.equals(code)
         && job.method().equals("GET")
         && path.length == 5
         && path[4].equals("info")) {
-      String id = URLDecoder.decode(path[3], StandardCharsets.UTF_8);
-      var group = group(job.bot(), id);
+      var group = target;
       synchronized (groups) {
         directory.dissolveGroup(group);
         groups.remove(group);
@@ -371,7 +492,7 @@ final class ApiObservations implements OutboundQueue.Observer {
     }
     String[] path = job.path().split("/");
     for (int i = 0; i < path.length; i++)
-      path[i] = URLDecoder.decode(path[i], StandardCharsets.UTF_8);
+      path[i] = URLDecoder.decode(path[i].replace("+", "%2B"), StandardCharsets.UTF_8);
     Instant now = Instant.now();
     var data = response.data();
     if (job.method().equals("DELETE")
@@ -510,7 +631,7 @@ final class ApiObservations implements OutboundQueue.Observer {
           if (read == null) return;
           var targets = read.generation().pendingRoles.remove(job.id());
           var slot = read.slot();
-          if (groups.get(key) != slot || directory.isGroupDissolved(key)) return;
+          if (groups.get(key) != slot || directory.unavailable(key)) return;
           if (path[4].equals("restrict_chat_setting")) {
             slot.mute = GroupMuteSnapshot.from(path[3], data, now);
           } else if (slot.generation == read.generation()) {

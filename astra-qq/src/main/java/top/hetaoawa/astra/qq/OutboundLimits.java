@@ -96,6 +96,7 @@ public final class OutboundLimits {
     }
   }
 
+  final StreamTracker streams = new StreamTracker();
   private final BotId bot;
   private final Policy policy;
   private final QuotaStore store;
@@ -221,15 +222,20 @@ public final class OutboundLimits {
       boolean external,
       Runnable beforeTransmission)
       throws InterruptedException {
+    return acquire(method, path, body, external, beforeTransmission, false);
+  }
+
+  Permit acquire(String method, String path, Map<String, Object> body, boolean external,
+      Runnable beforeTransmission, boolean retry) throws InterruptedException {
     if (beforeTransmission instanceof Guard guard) guard.check();
     boolean replyReserved = beforeTransmission instanceof Guard guard && guard.replyReserved();
     Plan plan = plan(classify(method, path, external), body, replyReserved);
-    reject(plan, store.check(plan.charges(), clock.millis()));
+    if (!retry) reject(plan, store.check(plan.charges(), clock.millis()));
     while (true) {
       if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
       if (clock.millis() >= plan.resetAt()) {
         plan = plan(plan.request(), body, replyReserved);
-        reject(plan, store.check(plan.charges(), clock.millis()));
+        if (!retry) reject(plan, store.check(plan.charges(), clock.millis()));
       }
       if (beforeTransmission instanceof Guard guard) {
         guard.check();
@@ -243,11 +249,11 @@ public final class OutboundLimits {
         wait = delay(plan, now);
         if (wait == 0 && permits.tryAcquire()) {
           try {
+            checkTarget(plan.request(), body);
             if (beforeTransmission instanceof Guard guard) guard.checkBeforeCharge();
-            var denied = store.reserve(plan.charges(), now);
-            reject(plan, denied);
+            if (!retry) reject(plan, store.reserve(plan.charges(), now));
             commit(plan.windows(), now);
-            beforeTransmission.run();
+            if (!retry) beforeTransmission.run();
             return permits::release;
           } catch (Throwable e) {
             permits.release();
@@ -297,6 +303,7 @@ public final class OutboundLimits {
                 .toEpochMilli();
     List<Window> w = new ArrayList<>();
     List<QuotaStore.Charge> q = new ArrayList<>();
+    checkTarget(r, body);
     var route = rules.get(r.operation());
     if (route != null && route.count() > 0)
       w.add(
@@ -308,8 +315,8 @@ public final class OutboundLimits {
     if (route != null && route.burst() > 0)
       rate(w, "route:burst:" + r.operation(), "bot", route.burst(), route.windowMillis());
     boolean passive =
-        !QqJson.string(body.get("msg_id")).isBlank()
-            || !QqJson.string(body.get("event_id")).isBlank();
+        MessageChecks.text(body.get("msg_id"))
+            || MessageChecks.text(body.get("event_id"));
     boolean stream = r.operation().equals("v2_users_user_openid_stream_messages.post");
     boolean autoSend = Boolean.parseBoolean(String.valueOf(body.get("srv_send_msg")));
     boolean
@@ -320,7 +327,7 @@ public final class OutboundLimits {
         group =
             r.operation().equals("v2_groups_group_openid_messages.post")
                 || (autoSend && r.operation().equals("v2_groups_group_openid_files.post"));
-    if ((c2c || group) && (!stream || QqJson.string(body.get("stream_msg_id")).isBlank())) {
+    if ((c2c || group) && (!stream || !streams.continuation(r.target(), body))) {
       if (group && mentionsEveryone(body))
         daily(q, "group:at-everyone:daily", r.target(), 1, reset, null);
       if (c2c && Boolean.parseBoolean(String.valueOf(body.get("is_wakeup")))) {
@@ -358,7 +365,7 @@ public final class OutboundLimits {
                 null,
                 "recall:" + period));
       } else if (passive) {
-        String mid = QqJson.string(body.get("msg_id"));
+        String mid = body.get("msg_id") instanceof String id ? id : "";
         if (!replyReserved && !mid.isBlank())
           q.add(
               new QuotaStore.Charge(
@@ -549,8 +556,122 @@ public final class OutboundLimits {
     return QqJson.map(state.value());
   }
 
+  private static boolean message(Request r, Map<String, Object> body) {
+    return switch (r.operation()) {
+      case "v2_users_user_openid_messages.post", "v2_groups_group_openid_messages.post",
+          "v2_users_user_openid_stream_messages.post" -> true;
+      case "v2_users_user_openid_files.post", "v2_groups_group_openid_files.post" ->
+          Boolean.parseBoolean(String.valueOf(body.get("srv_send_msg")));
+      default -> false;
+    };
+  }
+
+  public void checkTarget(String method, String path, Map<String, Object> body) {
+    if (!"POST".equals(method)) return;
+    checkTarget(classify(method, path, false), body);
+  }
+
+  private void checkTarget(Request r, Map<String, Object> body) {
+    if (!message(r, body) || MessageChecks.text(body.get("msg_id"))
+        || MessageChecks.text(body.get("event_id"))
+        || r.operation().equals("v2_users_user_openid_stream_messages.post")
+            && streams.continuation(r.target(), body)) return;
+    String scene = r.operation().startsWith("v2_users_") ? "c2c" : "group";
+    if (store.load(key("disabled:" + scene, r.target()), clock.millis()) != null)
+      throw new PlatformException("Proactive messages disabled", 0, "ACTIVE_MESSAGE_DISABLED", "", true, null);
+    if (store.load(key("exhausted:" + scene, r.target()), clock.millis()) != null)
+      throw new PlatformException("Daily proactive limit reached", 0, "ACTIVE_DAILY_LIMIT", "", true, null);
+  }
+
+  // Idle targets need no entry. Seed a new order above every sequence previously issued.
+  private long lastSwitchSeq;
+  private final Map<String, SwitchOrder> switchOrders = new HashMap<>();
+
+  private final class SwitchOrder {
+    long nextSeq = lastSwitchSeq;
+    long appliedSeq;
+    int active;
+
+    long issue() {
+      lastSwitchSeq = Math.max(lastSwitchSeq, ++nextSeq);
+      return nextSeq;
+    }
+  }
+
+  public final class SwitchRead implements AutoCloseable {
+    private final String key;
+    private final SwitchOrder order;
+    private final long reqSeq;
+    private boolean closed;
+
+    private SwitchRead(String key) {
+      this.key = key;
+      order = switchOrders.computeIfAbsent(key, ignored -> new SwitchOrder());
+      order.active++;
+      reqSeq = order.issue();
+    }
+
+    public void apply(Map<String, Object> response) {
+      if (response.get("allow_proactive_msg") instanceof Boolean enabled)
+        write("query", enabled);
+    }
+
+    private void write(String source, boolean enabled) {
+      synchronized (OutboundLimits.this) {
+        if (closed || reqSeq <= order.appliedSeq) return;
+        store.save(key, source, enabled ? clock.millis() : Long.MAX_VALUE);
+        order.appliedSeq = reqSeq;
+      }
+    }
+
+    public void observe(java.util.function.Consumer<Boolean> action) {
+      synchronized (OutboundLimits.this) {
+        // Equality admits the cache update belonging to the response just applied.
+        action.accept(!closed && reqSeq >= order.appliedSeq);
+      }
+    }
+
+    public void close() {
+      synchronized (OutboundLimits.this) {
+        if (closed) return;
+        closed = true;
+        if (--order.active == 0) switchOrders.remove(key);
+      }
+    }
+  }
+
+  public SwitchRead beginSwitchRead(String method, String path) {
+    return beginSwitchRead(method, path, Map.of());
+  }
+
+  synchronized SwitchRead beginSwitchRead(String method, String path, Map<String, Object> body) {
+    if (!"GET".equals(method) && !"POST".equals(method)) return null;
+    var request = classify(method, path, false);
+    String scene = switch (request.operation()) {
+      case "v2_users_user_openid_info.get" -> "c2c";
+      case "v2_groups_group_openid_bot_state.get" -> "group";
+      default -> !message(request, body) ? null
+          : request.operation().startsWith("v2_users_") ? "c2c" : "group";
+    };
+    if (scene == null) return null;
+    return new SwitchRead(key("disabled:" + scene, request.target()));
+  }
+
+  private void updateSwitch(String key, String source, boolean enabled) {
+    store.save(key, source, enabled ? clock.millis() : Long.MAX_VALUE);
+    var order = switchOrders.get(key);
+    if (order == null) lastSwitchSeq++;
+    else order.appliedSeq = order.issue();
+  }
+
   public synchronized void observe(Event event) {
     long now = clock.millis();
+    String type = event.data().platformType();
+    if (type.equals("C2C_MSG_RECEIVE") || type.equals("C2C_MSG_REJECT"))
+      updateSwitch(key("disabled:c2c", event.chat().id()), type, type.equals("C2C_MSG_RECEIVE"));
+    if (type.equals("GROUP_BOT_PROACTIVE_MSG_CHANGE")
+        && event.data().raw().get("allow_proactive_msg") instanceof Boolean enabled)
+      updateSwitch(key("disabled:group", event.chat().id()), type, enabled);
     if (event instanceof MessageEvent m) {
       var chat = m.data().chat();
       if (chat.scene() == Scene.C2C) {
@@ -591,10 +712,29 @@ public final class OutboundLimits {
       Map<String, List<String>> headers,
       Map<String, Object> data,
       boolean external) {
+    feedback(method, path, request, status, headers, data, external, null);
+  }
+
+  synchronized void feedback(String method, String path, Map<String, Object> request, int status,
+      Map<String, List<String>> headers, Map<String, Object> data, boolean external,
+      SwitchRead setting) {
     long now = clock.millis();
     Request r = classify(method, path, external);
-    String code = QqJson.string(data.getOrDefault("err_code", data.get("code")));
+    String code = QqErrorCodes.code(data);
     boolean success = status / 100 == 2 && (code.isBlank() || code.equals("0"));
+    String scene = r.operation().startsWith("v2_users_") ? "c2c" : "group";
+    if (message(r, request)) {
+      boolean user = scene.equals("c2c");
+      if (code.equals(user ? QqErrorCodes.USER_DAILY_LIMIT : QqErrorCodes.GROUP_DAILY_LIMIT)) {
+        long reset = clock.instant().atZone(policy.dayZone()).toLocalDate().plusDays(1)
+            .atStartOfDay(policy.dayZone()).toInstant().toEpochMilli();
+        store.save(key("exhausted:" + scene, r.target()), code, reset);
+      }
+      if (code.equals(user ? QqErrorCodes.USER_REJECTED : QqErrorCodes.GROUP_PROACTIVE_DISABLED)) {
+        if (setting != null) setting.write(code, false);
+        else updateSwitch(key("disabled:" + scene, r.target()), code, false);
+      }
+    }
     if (success) {
       if (method.equals("GET")
           && path.startsWith("/channels/")

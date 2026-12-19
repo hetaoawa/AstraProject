@@ -24,12 +24,13 @@ class SqliteMaintenanceTest {
   @Test
   void versionSevenUpgradeAddsIndexesUsedByTheExpiryQueries() {
     try (var db = open("upgrade.db")) {
+      db.jdbc.execute("ALTER TABLE astra_reply_contexts DROP COLUMN rejected");
       db.jdbc.execute("DROP INDEX astra_quotas_expires");
       db.jdbc.execute("DROP INDEX astra_rate_state_expires");
       db.jdbc.update("UPDATE astra_schema_version SET version=7");
     }
     try (var db = open("upgrade.db")) {
-      assertEquals(8, db.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
+      assertEquals(9, db.jdbc.queryForObject("SELECT version FROM astra_schema_version", Integer.class));
       var quotaPlan = db.jdbc.queryForList(
           "EXPLAIN QUERY PLAN SELECT quota_key FROM astra_quotas WHERE expires_at<=? LIMIT 256", 1);
       var ratePlan = db.jdbc.queryForList(

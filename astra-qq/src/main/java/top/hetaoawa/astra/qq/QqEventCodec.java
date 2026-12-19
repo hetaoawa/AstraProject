@@ -99,6 +99,7 @@ public final class QqEventCodec implements EventCodec {
                   : null;
           String type = data.platformType();
           if (isBotSetting(type) || type.equals("GROUP_MEMBER_ROLE_CHANGE")) {
+            // Historical GROUP_MSG_RECEIVE/REJECT merged into GROUP_BOT_RECV_SCOPE_CHANGE on 2026-12-18.
             if (details == null) details = QqNoticeParser.parse(type, data.raw());
             if (memberChange == null && type.equals("GROUP_MEMBER_ROLE_CHANGE"))
               memberChange = QqMemberEvents.change(

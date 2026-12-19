@@ -17,6 +17,26 @@ class RecentProtocolTest {
   @TempDir Path temp;
 
   @Test
+  void suggestionWireFormatSnapshotAndUnicodeBoundaries() {
+    var plain = MessagePayload.text("hello");
+    assertFalse(plain.toMap().containsKey("suggest_prompt"));
+    var items = new ArrayList<MessagePayload.SuggestPrompt>();
+    String max = "😀".repeat(20);
+    items.add(MessagePayload.SuggestPrompt.of(max));
+    var suggested = plain.withSuggestions(items).reference(new MessagePayload.Reference("idx", null));
+    items.clear();
+    assertEquals(List.of(Map.of("text", max)), suggested.toMap().get("suggest_prompt"));
+    assertThrows(UnsupportedOperationException.class, () -> suggested.suggestPrompt().clear());
+    assertEquals(3, plain.withSuggestionTexts(List.of("a", "b", "c")).suggestPrompt().size());
+    assertThrows(IllegalArgumentException.class, () -> plain.withSuggestions(items));
+    assertThrows(IllegalArgumentException.class, () -> plain.withSuggestions(Collections.singletonList(null)));
+    assertThrows(IllegalArgumentException.class,
+        () -> plain.withSuggestionTexts(List.of("a", "b", "c", "d")));
+    for (String bad : Arrays.asList(null, "", "  ", max + "x"))
+      assertThrows(IllegalArgumentException.class, () -> MessagePayload.SuggestPrompt.of(bad));
+  }
+
+  @Test
   void suppliedGroupPacketExposesNicknameUnionAndEachKindOfIdentifier() throws Exception {
     var codec = new QqEventCodec();
     var bot = new BotId("bot", "production");

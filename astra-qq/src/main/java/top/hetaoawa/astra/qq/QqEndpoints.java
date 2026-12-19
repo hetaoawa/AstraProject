@@ -80,11 +80,15 @@ public final class QqEndpoints {
   public static final String V2_USERS_USER_OPENID_STREAM_MESSAGES_POST =
       "v2_users_user_openid_stream_messages.post";
   public static final String GET_GUILD_API_PERMISSION = "get_guild_api_permission";
+  /** @deprecated 频道公告接口【已下线】。 */
+  @Deprecated
   public static final String DELETE_GUILD_ANNOUNCES = "delete_guild_announces";
   public static final String POST_API_PERMISSION_DEMAND = "post_api_permission_demand";
   public static final String AUDIO_CONTROL = "audio_control";
   public static final String DELETE_MIC = "delete_mic";
   public static final String DELETE_THREAD = "delete_thread";
+  /** @deprecated 频道公告接口【已下线】。 */
+  @Deprecated
   public static final String POST_GUILD_ANNOUNCES = "post_guild_announces";
   public static final String PUT_MIC = "put_mic";
   public static final String GET_THREADS_LIST = "get_threads_list";

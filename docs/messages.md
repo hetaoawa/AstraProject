@@ -28,7 +28,7 @@
 
 `context.messaging().send(chat, body)` 优先使用当前单聊中最新发出、仍有效且还有回复次数的消息 ID。群聊在最近一次群消息事件为 `GROUP_MESSAGE_CREATE` 时也按这个顺序选择。收到更新的 `GROUP_AT_MESSAGE_CREATE` 或尚未确认模式时，群聊走主动发送。重投的旧事件不能覆盖更新的模式。
 
-自动选中的 ID 在排队或等候限速时失效，框架会在当前任务里重新选最新的可用 ID。QQ 明确返回 `40034005` 或 `40034128` 时，这次发送会跳过被拒绝的 ID，再尝试其他候选。没有可用 ID 就按主动消息发送，使用主动消息的频控和额度。网络超时等结果不明的失败会直接返回。
+自动发送最多选用 3 个被动 ID。发送前发现本地过期或额度不可用，或 QQ 明确返回 `40034005`、`40034128` 且此前结果均明确时，可改用下一候选并重新领取 `msg_seq`。平台拒绝的 ID 立即失效。达到上限即停止；提前耗尽候选时，只有关系有效、主动开关允许且未达单目标每日上限才转主动。显式回复不换 ID、不转主动。超时或结果不明时不切换。遇到 `50000000`～`59999999` 或 `40011027` 时，允许的重试沿用当前 `msg_id + msg_seq`。
 
 框架在事件入队前登记消息，不依赖消息历史或报文归档。群消息和原生单聊消息均从原消息发出起 **60 分钟**内有效。原生单聊每个 ID 最多使用 **4 次**，群消息默认 **5 次**，符合管理员条件时为 **50 次**。自动复用限定在同一机器人、环境、聊天场景和目标，不扣主动消息频控和日额度，仍计入对应发送接口的 100 QPS 及适用的其他限制。重复推送不刷新时效或次数，多个插件及重启后的进程共享数据库计数。
 
@@ -72,7 +72,7 @@ context.messaging().replyPrivately(groupEvent, userOpenid, MessagePayload.text("
 | `TEMPORARY` | TMP 临时索引 |
 | `UNKNOWN` | 尚未识别的索引类型 |
 
-`observedIn` 记录索引出现在哪次事件中。TMP 只在本次观察中提供临时引用能力，后续引用是否可用由平台决定。正文相同的消息不会因此合并索引，引用请求也不会自动重试。
+`observedIn` 记录索引出现在哪次事件中。TMP 只在本次观察中提供临时引用能力，后续引用是否可用由平台决定。正文相同的消息不会因此合并索引，引用请求遵循[统一重试规则](rate-limits.md)。
 
 只有平台明确给出相同消息 ID 时，框架才将索引保存为同一历史记录的别名。本地查到记录后，临时索引仍可能已经失效。引用快照没有原消息 ID 时，框架保留已知内容，不补造原消息身份。
 
@@ -80,7 +80,20 @@ context.messaging().replyPrivately(groupEvent, userOpenid, MessagePayload.text("
 
 `api().moderation().listAnnouncements(group)` 发送 `cursor=&limit=10`。将返回的 `nextCursor()` 传给 `listAnnouncements(group, cursor)` 继续查询，空串表示结束。第三个参数可指定每页 1 至 50 项。按 `items()` 的原顺序展示，首页的入群须知（`instruction`）在前，随后是按发布时间倒序的公告（`announcement`）。平台拒绝访问时会收到带原错误码的 `PlatformException`，例如 `11253`。
 
-`botState(group).thenApply(BotGroupState::adminPermissions)` 可读取权限快照。每项的 `groupAuthorized()` 表示群主是否授权，缺失时为 `null`，空列表表示未取得权限项。权限变更事件的增量字段为 `enabled`。四种[群设置与角色通知](events.md#群设置与角色通知)均不支持被动回复，即使带事件 ID 也返回 `NOTICE_REPLY_UNSUPPORTED`。
+`botState(group).thenApply(BotGroupState::adminPermissions)` 可读取权限快照。每项的 `groupAuthorized()` 表示群主是否授权，缺失时为 `null`，空列表表示未取得权限项。权限变更事件的增量字段为 `enabled`。[群设置与角色通知](events.md#群设置与角色通知)中只有 `GROUP_BOT_RECV_SCOPE_CHANGE` 可用外层事件 ID 被动回复。群聊还支持 `INTERACTION_CREATE`、`GROUP_ADD_ROBOT`，单聊支持 `INTERACTION_CREATE`、`C2C_MSG_RECEIVE`、`FRIEND_ADD`。
+
+## 单聊 Markdown 隐藏头像并居中
+
+QQ 开放平台官方文档尚未公开 `markdown.style`。设置 `layout = "hide_avatar_and_center"` 可让客户端隐藏头像并居中显示该消息。仅限单聊 Markdown（`msg_type = 2`），包括群消息通过 `replyPrivately` 转私聊。群聊、频道和频道私信均不支持。
+
+```java
+var markdown = MessagePayload.Markdown.content("这是一条非常神圣的消息123").hideAvatarAndCenter();
+messaging.send(userChat, MessagePayload.markdown(markdown, null));
+```
+
+## 自动建议
+
+单聊文本或 Markdown 可用 `MessagePayload.text("还想了解什么？").withSuggestionTexts(List.of("查看示例", "返回首页"))`。群消息转私聊也可使用。每次 1～3 条，每条非空白且最多 20 个 Unicode 码点。原始请求使用 `suggest_prompt` 对象数组，每项有字符串 `text`，普通消息须显式指定 `msg_type` 为 0 或 2 并提供对应正文。
 
 ## 常用请求
 
@@ -99,7 +112,7 @@ context.messaging().reply(event, MessagePayload.markdown(
 
 自平台 2026-11-16 更新后，批量移除接口只接收 `member_openids`，单次 1～20 个，响应为 `remove_members_result`。使用 `new Moderation.RemoveMembers(members)` 或 `kick(group, members)`。旧的双参数构造方法已弃用：`false` 仍可使用且不发送该字段，`true` 会在请求前报错，不会静默忽略拉黑意图。
 
-`kickAndBlacklist` 现在先移除成员，再调用独立黑名单接口。只有移除结果为 `success` 才执行第二步，两步分别受限速和权限检查，整个过程不自动重试。独立黑名单接口仍需平台白名单权限，且只允许拉黑已不在群中的用户。
+`kickAndBlacklist` 现在先移除成员，再调用独立黑名单接口。只有移除结果为 `success` 才执行第二步，两步分别受限速和权限检查，框架不会重跑整个流程，单步凭证失效遵循[统一重试规则](rate-limits.md)。独立黑名单接口仍需平台白名单权限，且只允许拉黑已不在群中的用户。
 
 组合方法的 `RemoveResult.response()` 保留移除响应，`blacklistResponse()` 保留第二步响应，`addToMemberBlacklistFailOpenids()` 为第二步返回的 `fail_openids`，调用者需要检查是否存在部分失败。移除成功后若第二步请求异常，会抛出 `Moderation.BlacklistAfterRemovalException`，其 `removal()` 可取得已完成的移除结果，原始异常由 `getCause()` 获取；不要因此重复移除。
 
@@ -117,7 +130,7 @@ context.api().userInfo(userOpenid).thenAccept(info -> {
 });
 ```
 
-`userInfo` 调用新增的 `GET /v2/users/{user_openid}/info`，返回 `UserInfo`，包含 `unionOpenid()`、`username()`、`avatar()`、`allowProactiveMsg()` 和完整 `response()`。开关为 `false` 表示不接收主动推送，字段缺失时为 `null`；查询结果不会自动禁止被动回复，也不会覆盖现有消息配额。平台最终决定发送资格。
+`userInfo` 调用新增的 `GET /v2/users/{user_openid}/info`，返回 `UserInfo`，包含 `unionOpenid()`、`username()`、`avatar()`、`allowProactiveMsg()` 和完整 `response()`。开关为 `false` 表示不接收主动推送，字段缺失时为 `null`；关闭时阻断主动发送，合法被动回复仍可用。平台最终决定发送资格。
 
 同一机器人环境的用户查询合计限制为 10 次/秒。目标必须与机器人有好友关系，否则返回 `40184001`。请求成功后，运行时按请求路径中的 `user_openid` 保存资料，包含 `false` 的主动推送开关；不会因响应没有 `id` 而丢失资料，也不会把单聊用户当作群成员。跨机器人关联仍需显式启用 union 并收到有效标识。普通资料查询仍只读缓存，群资料的 `find(identity, true)` 不用于查询单聊用户。
 

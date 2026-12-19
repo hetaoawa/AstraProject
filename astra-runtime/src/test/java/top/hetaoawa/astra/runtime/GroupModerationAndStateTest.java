@@ -31,6 +31,101 @@ class GroupModerationAndStateTest {
   @TempDir Path temp;
 
   @Test
+  void lateWriteAndReadFailuresCannotEraseRestoredRelationsOrReplySequences() throws Exception {
+    try (var db = database(); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+      var directory = directory(db);
+      var history = new JdbcHistory(db, true);
+      var observer = new ApiObservations(directory, history);
+      var self = observer.botSelf(bot, new StubApi(call -> fail()));
+      var store = new JdbcOutboundStore(db);
+      for (String recovery : List.of("GROUP_ADD_ROBOT", "FRIEND_ADD", "C2C_MESSAGE_CREATE")) {
+        boolean isGroup = recovery.equals("GROUP_ADD_ROBOT");
+        var target = isGroup ? group : new Identity(bot, EntityType.USER, "user_openid", "u");
+        var conversation = isGroup ? chat : new ChatRef(bot, Scene.C2C, "u", "");
+        String path = isGroup ? "/v2/groups/g/" : "/v2/users/u/";
+        var post = job("POST", path + "messages");
+        var get = job("GET", path + "info");
+        var entered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        var responses = new ArrayList<Future<?>>();
+        for (var request : List.of(post, get)) {
+          responses.add(workers.submit(() -> {
+            observer.before(request);
+            observer.starting(request);
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            observer.after(request, null, failure(isGroup ? "40034101" : "40181001"));
+            return null;
+          }));
+        }
+        try {
+          assertTrue(entered.await(5, TimeUnit.SECONDS));
+          if (!recovery.equals("C2C_MESSAGE_CREATE")) {
+            observer.after(job("GET", path + "info"), null, failure(isGroup ? "40054003" : "40054004"));
+            assertTrue(directory.unavailable(target));
+          }
+          var added = normalize(recovery, isGroup ? Map.of("group_openid", "g")
+              : Map.of("openid", "u", "author", Map.of("user_openid", "u"), "id", "new"));
+          directory.observe(added);
+          observer.observe(added);
+          if (isGroup) {
+            directory.observe(memberEvent("ADD", "new-member", 1));
+            var read = job("GET", path + "bot_state");
+            observer.before(read);
+            observer.starting(read);
+            observer.after(read, response(Map.of("member_openid", "self")), null);
+          }
+          store.rememberReply(conversation.key(), recovery, System.currentTimeMillis() + 60000, 4);
+          assertEquals(1, store.claimReply(conversation.key(), recovery, System.currentTimeMillis()).sequence());
+        } finally {
+          release.countDown();
+        }
+        for (var response : responses) response.get(5, TimeUnit.SECONDS);
+        assertFalse(directory.unavailable(target));
+        assertTrue(directory.find(target).isPresent());
+        observer.check(post);
+        assertEquals(2, store.claimReply(conversation.key(), recovery, System.currentTimeMillis()).sequence());
+        assertEquals("FAILED", history.find(conversation, "outbound:" + post.id(), null)
+            .orElseThrow().processingState());
+        if (isGroup) {
+          assertEquals(1, directory.members(chat, 0, 10).items().size());
+          assertTrue(self.cached().groups().containsKey("g"));
+        }
+      }
+    }
+  }
+
+  @Test
+  void membershipLossClearsMembersAndBlocksLateRefreshUntilRejoin() {
+    try (var db = database()) {
+      var directory = directory(db);
+      var observer = new ApiObservations(directory, new JdbcHistory(db, false));
+      for (String code : List.of("40034101", "40054003")) {
+        directory.observe(memberEvent("ADD", "a", 1));
+        var read = job("GET", "/v2/groups/g/info");
+        observer.before(read);
+        observer.starting(read);
+        var late = job("GET", "/v2/groups/g/info");
+        observer.before(late);
+        observer.starting(late);
+        var send = job("POST", "/v2/groups/g/messages");
+        observer.after(send, null, failure(code));
+        observer.after(read, response(Map.of("group_name", "late")), null);
+        assertFalse(directory.isGroupDissolved(group));
+        assertTrue(directory.find(group).isEmpty());
+        assertTrue(directory.members(chat, 0, 10).items().isEmpty());
+        assertThrows(PlatformException.class, () -> observer.check(send));
+        var added = normalize("GROUP_ADD_ROBOT", Map.of("group_openid", "g"));
+        directory.observe(added);
+        observer.observe(added);
+        observer.after(late, response(Map.of("group_name", "stale")), null);
+        assertFalse(directory.find(group).orElseThrow().fields().containsKey("group_name"));
+        assertDoesNotThrow(() -> observer.check(send));
+      }
+    }
+  }
+
+  @Test
   void onlyGroupInfoFailureDissolvesTheGroupAndPersistsTheExclusion() {
     try (var db = database()) {
       var directory = directory(db);
@@ -510,6 +605,7 @@ class GroupModerationAndStateTest {
       var queried = await(moderation.muteSettings("g"));
       var muteJob = job("GET", "/v2/groups/g/restrict_chat_setting");
       observer.before(muteJob);
+      observer.starting(muteJob);
       observer.after(muteJob, response(mute), null);
       var cached = moderation.cachedMuteSettings("g").orElseThrow();
       assertEquals(queried.globalRule(), cached.globalRule());
@@ -527,6 +623,7 @@ class GroupModerationAndStateTest {
       assertEquals("owner", await(moderation.botState("g")).memberRole());
       var stateJob = job("GET", "/v2/groups/g/bot_state");
       observer.before(stateJob);
+      observer.starting(stateJob);
       observer.after(stateJob, response(state), null);
       var self = observer.botSelf(bot, api);
       var groupState = await(self.groupState("g"));
@@ -829,7 +926,9 @@ class GroupModerationAndStateTest {
         var state = job(id, "GET", "/v2/groups/g/bot_state");
         var mute = job(id, "GET", "/v2/groups/g/restrict_chat_setting");
         observer.before(state);
+        observer.starting(state);
         observer.before(mute);
+        observer.starting(mute);
         observer.after(state, response(Map.of("member_openid", "member-" + label)), null);
         observer.after(
             mute,
@@ -1106,11 +1205,14 @@ class GroupModerationAndStateTest {
         var state = job("GET", "/v2/groups/g/bot_state");
         var mute = job("GET", "/v2/groups/g/restrict_chat_setting");
         observer.before(state);
+        observer.starting(state);
         observer.after(state, result, null);
         observer.observe(memberEvent("ROLE_CHANGE", "other", 1));
         assertTrue(self.cached().groups().containsKey("g"));
         observer.before(state);
+        observer.starting(state);
         observer.before(mute);
+        observer.starting(mute);
         var event = normalize(type, Map.of("group_openid", "g", "bot_openid", "self"));
         observer.observe(event);
         observer.starting(state);
@@ -1120,6 +1222,7 @@ class GroupModerationAndStateTest {
         observer.observe(event);
         assertEquals(type, observer.cachedMuteSettings(bot, "g").orElseThrow().globalRule().mode());
         observer.before(state);
+        observer.starting(state);
         observer.after(state, response(Map.of()), null);
         observer.observe(memberEvent("ROLE_CHANGE", "self", 2));
         assertTrue(self.cached().groups().isEmpty());
@@ -1127,16 +1230,19 @@ class GroupModerationAndStateTest {
       observer.observe(normalize("GROUP_DEL_ROBOT", Map.of("group_openid", "g")));
       var failed = job("GET", "/v2/groups/g/bot_state");
       observer.before(failed);
+      observer.starting(failed);
       observer.observe(memberEvent("ROLE_CHANGE", "self", 1));
       observer.after(failed, null, failure("11253"));
       var retry = job("GET", "/v2/groups/g/bot_state");
       observer.before(retry);
+      observer.starting(retry);
       observer.after(retry, result, null);
       assertTrue(self.cached().groups().containsKey("g"));
       for (String id : List.of("self", "", "other")) {
         observer.observe(normalize("GROUP_ADD_ROBOT", Map.of("group_openid", "g")));
         var read = job("GET", "/v2/groups/g/bot_state");
         observer.before(read);
+        observer.starting(read);
         observer.observe(memberEvent("ROLE_CHANGE", "self", 1));
         observer.observe(memberEvent("ROLE_CHANGE", "another", 2));
         observer.after(read, response(id.isEmpty() ? Map.of() : Map.of("member_openid", id)), null);
@@ -1155,6 +1261,7 @@ class GroupModerationAndStateTest {
       for (long seconds : List.of(1_800_000_000L, maxSeconds, maxSeconds + 1, 10_000_000_000_000_000L)) {
         var read = job("GET", "/v2/groups/g/bot_state");
         observer.before(read);
+        observer.starting(read);
         observer.after(read, response(Map.of("member_openid", "self")), null);
         assertTrue(self.cached().groups().containsKey("g"));
         var before = Instant.now();
@@ -1180,6 +1287,7 @@ class GroupModerationAndStateTest {
       var self = observer.botSelf(bot, new StubApi(call -> {
         var read = job("GET", "/v2/groups/g/bot_state");
         observer.before(read);
+        observer.starting(read);
         var result = calls.incrementAndGet() == 1
             ? response(Map.of("member_role", "member"))
             : response(Map.of("member_openid", "self", "member_role", "admin"));
@@ -1188,6 +1296,7 @@ class GroupModerationAndStateTest {
       }));
       var mute = job("GET", "/v2/groups/g/restrict_chat_setting");
       observer.before(mute);
+      observer.starting(mute);
       observer.after(mute, response(Map.of()), null);
       var snapshot = observer.cachedMuteSettings(bot, "g").orElseThrow();
       assertNull(await(self.groupState("g")).memberOpenid());

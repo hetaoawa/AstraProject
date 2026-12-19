@@ -7,7 +7,7 @@ import top.hetaoawa.astra.api.*;
 
 public final class QqMessaging implements Messaging {
   private static final Set<String> GROUP_NOTICES =
-      Set.of("INTERACTION_CREATE", "GROUP_ADD_ROBOT", "GROUP_MSG_RECEIVE");
+      Set.of("INTERACTION_CREATE", "GROUP_ADD_ROBOT", "GROUP_BOT_RECV_SCOPE_CHANGE");
   private static final Set<String> C2C_NOTICES =
       Set.of("INTERACTION_CREATE", "C2C_MSG_RECEIVE", "FRIEND_ADD");
   private final String owner;
@@ -74,6 +74,7 @@ public final class QqMessaging implements Messaging {
   public CompletionStage<ApiResponse> send(ChatRef chat, Map<String, Object> body) {
     try {
       check(chat);
+      MessageChecks.validate("POST", path(chat, null), body);
       if (body.containsKey("msg_id") || body.containsKey("event_id"))
         throw new IllegalArgumentException(
             "Use reply(source, body) for passive replies, or raw API with an explicit validity"
@@ -90,6 +91,7 @@ public final class QqMessaging implements Messaging {
   public CompletionStage<ApiResponse> reply(MessageEvent source, Map<String, Object> body) {
     try {
       check(source.chat());
+      MessageChecks.validate("POST", path(source.chat(), null), body);
       Scene scene = source.chat().scene();
       long deadline = requireValidSource(source);
       String messageId = source.message().id();
@@ -131,6 +133,8 @@ public final class QqMessaging implements Messaging {
             true,
             null);
       var target = new ChatRef(bot, Scene.C2C, userOpenid, "");
+      MessageChecks.validate("POST", path(target, null), body);
+      queue.checkRelation(target);
       return queue.submitReply(
           owner,
           target,

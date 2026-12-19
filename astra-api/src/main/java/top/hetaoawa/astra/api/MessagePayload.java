@@ -16,9 +16,58 @@ public record MessagePayload(
     String image,
     Embed embed,
     Ark ark,
-    Card card)
+    Card card,
+    List<SuggestPrompt> suggestPrompt)
     implements RequestPayload {
+  public MessagePayload(
+    Integer msgType,
+    String content,
+    Markdown markdown,
+    Keyboard keyboard,
+    Media media,
+    Reference messageReference,
+    String msgId,
+    String eventId,
+    Integer msgSeq,
+    String image,
+    Embed embed,
+    Ark ark,
+    Card card) {
+    this(msgType, content, markdown, keyboard, media, messageReference, msgId, eventId, msgSeq,
+        image, embed, ark, card, null);
+  }
+
+  public record SuggestPrompt(String text) implements RequestPayload {
+    public SuggestPrompt {
+      if (text == null || text.isBlank() || text.codePointCount(0, text.length()) > 20)
+        throw new IllegalArgumentException("Suggestion must contain 1–20 nonblank code points");
+    }
+
+    public static SuggestPrompt of(String text) {
+      return new SuggestPrompt(text);
+    }
+  }
+
+  static List<SuggestPrompt> suggestions(List<SuggestPrompt> items) {
+    if (items == null) return null;
+    if (items.isEmpty() || items.size() > 3)
+      throw new IllegalArgumentException("Expected 1–3 suggestions");
+    for (Object item : items)
+      if (!(item instanceof SuggestPrompt)) throw new IllegalArgumentException("Invalid suggestion");
+    return List.copyOf(items);
+  }
+
+  public MessagePayload withSuggestions(List<SuggestPrompt> items) {
+    return new MessagePayload(msgType, content, markdown, keyboard, media, messageReference,
+        msgId, eventId, msgSeq, image, embed, ark, card, items);
+  }
+
+  public MessagePayload withSuggestionTexts(List<String> texts) {
+    return withSuggestions(texts == null ? null : texts.stream().map(SuggestPrompt::of).toList());
+  }
+
   public MessagePayload {
+    suggestPrompt = suggestions(suggestPrompt);
     if (msgId != null && eventId != null)
       throw new IllegalArgumentException("msg_id and event_id are mutually exclusive");
     if (msgSeq != null && msgSeq < 1)
@@ -207,7 +256,7 @@ public record MessagePayload(
   public MessagePayload reference(Reference reference) {
     return new MessagePayload(
         msgType, content, markdown, keyboard, media, reference, msgId, eventId, msgSeq, image,
-        embed, ark, card);
+        embed, ark, card, suggestPrompt);
   }
 
   public record Embed(String title, String prompt, Thumbnail thumbnail, List<EmbedField> fields)
@@ -230,11 +279,44 @@ public record MessagePayload(
       String customTemplateId,
       String content,
       List<Parameter> params,
-      Boolean forceVerifyImageResource)
+      Boolean forceVerifyImageResource,
+      Style style)
       implements RequestPayload {
+    public record Style(String layout) implements RequestPayload {
+      public static final String LAYOUT_HIDE_AVATAR_AND_CENTER = "hide_avatar_and_center";
+
+      public Style {
+        if (layout == null || layout.isBlank())
+          throw new IllegalArgumentException("Markdown layout required");
+      }
+
+      public static Style of(String layout) {
+        return new Style(layout);
+      }
+
+      public static Style hideAvatarAndCenter() {
+        return of(LAYOUT_HIDE_AVATAR_AND_CENTER);
+      }
+    }
+
+    public Markdown(Integer templateId, String customTemplateId, String content,
+        List<Parameter> params, Boolean forceVerifyImageResource) {
+      this(templateId, customTemplateId, content, params, forceVerifyImageResource, null);
+    }
+
+    public Markdown withStyle(Style style) {
+      return new Markdown(templateId, customTemplateId, content, params, forceVerifyImageResource, style);
+    }
+
+    public Markdown hideAvatarAndCenter() {
+      return withStyle(Style.hideAvatarAndCenter());
+    }
+
     public Markdown {
-      if (templateId != null && customTemplateId != null)
-        throw new IllegalArgumentException("Choose one template ID");
+      if (templateId != null && (customTemplateId != null || templateId <= 0)
+          || customTemplateId != null && customTemplateId.isBlank()
+          || content != null && (templateId != null || customTemplateId != null))
+        throw new IllegalArgumentException("Choose Markdown content or one valid template ID");
       params = params == null ? null : List.copyOf(params);
     }
 
